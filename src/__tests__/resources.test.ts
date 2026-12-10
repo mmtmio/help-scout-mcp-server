@@ -127,113 +127,90 @@ describe('ResourceHandler', () => {
     });
 
     describe('helpscout://conversations', () => {
-      it('should fetch conversations resource', async () => {
+      const apiRoot = baseURL.replace('/v2', '');
+
+      it('should fetch conversations from v3 List Conversations', async () => {
         const mockResponse = {
           _embedded: {
             conversations: [
-              { 
-                id: 1, 
+              {
+                id: 1,
                 subject: 'Test Conversation',
                 status: 'active',
                 customer: { id: 1, firstName: 'John', lastName: 'Doe' }
               }
             ]
           },
-          page: { size: 50, totalElements: 1 },
-          _links: { next: null }
+          _links: { self: { href: 'https://api.helpscout.net/v3/conversations' } }
         };
 
-        nock(baseURL)
-          .get('/conversations')
-          .query({ page: 1, size: 50 })
+        const scope = nock(apiRoot)
+          .get('/v3/conversations')
+          .query(actual => Object.keys(actual).length === 0)
           .reply(200, mockResponse);
 
         const resource = await resourceHandler.handleResource('helpscout://conversations');
 
+        expect(scope.isDone()).toBe(true);
         expect(resource.uri).toBe('helpscout://conversations');
         expect(resource.mimeType).toBe('application/json');
-        
+
         const data = JSON.parse(resource.text as string);
         expect(data.conversations).toHaveLength(1);
         expect(data.conversations[0].subject).toBe('Test Conversation');
-        expect(data.pagination).toBeDefined();
+        expect(data.nextCursor).toBeUndefined();
         expect(data.links).toBeDefined();
       });
 
-      it('should handle filter parameters', async () => {
-        const mockResponse = {
-          _embedded: { conversations: [] },
-          page: { size: 50, totalElements: 0 },
-          _links: { next: null }
-        };
-
-        nock(baseURL)
-          .get('/conversations')
-          .query({ page: 1, size: 50, status: 'active', mailbox: '123' })
-          .reply(200, mockResponse);
+      it('should map the legacy mailbox parameter to inboxId', async () => {
+        const scope = nock(apiRoot)
+          .get('/v3/conversations')
+          .query({ inboxId: '123', status: 'active' })
+          .reply(200, { _embedded: { conversations: [] }, _links: {} });
 
         const resource = await resourceHandler.handleResource(
           'helpscout://conversations?status=active&mailbox=123'
         );
-        expect(resource).toBeDefined();
+
+        expect(scope.isDone()).toBe(true);
         expect(resource.uri).toBe('helpscout://conversations?status=active&mailbox=123');
       });
 
-      it('should handle pagination parameters', async () => {
-        const requestedUri = 'helpscout://conversations?page=2&size=25';
-        const mockResponse = {
-          _embedded: { conversations: [] },
-          page: { size: 25, totalElements: 0, number: 2 },
-          _links: { prev: { href: '/conversations?page=1' } }
-        };
-
-        nock(baseURL)
-          .get('/conversations')
-          .query({ page: 2, size: 25 })
-          .reply(200, mockResponse);
+      it('should pass the cursor through and return nextCursor from the next link', async () => {
+        const requestedUri = 'helpscout://conversations?inboxId=123&cursor=page-2';
+        const scope = nock(apiRoot)
+          .get('/v3/conversations')
+          .query({ inboxId: '123', cursor: 'page-2' })
+          .reply(200, {
+            _embedded: { conversations: [{ id: 2, subject: 'Second page' }] },
+            _links: { next: { href: 'https://api.helpscout.net/v3/conversations?inboxId=123&cursor=page-3' } }
+          });
 
         const resource = await resourceHandler.handleResource(requestedUri);
-        
+
+        expect(scope.isDone()).toBe(true);
         expect(resource.uri).toBe(requestedUri);
         const data = JSON.parse(resource.text as string);
-        expect(data.pagination.number).toBe(2);
-        expect(data.pagination.size).toBe(25);
+        expect(data.conversations[0].subject).toBe('Second page');
+        expect(data.nextCursor).toBe('page-3');
       });
 
-      it('should reject invalid page parameters', async () => {
-        await expect(
-          resourceHandler.handleResource('helpscout://conversations?page=0')
-        ).rejects.toThrow('page must be a number between 1 and 10000');
-      });
-
-      it('should reject fractional page parameters', async () => {
-        await expect(
-          resourceHandler.handleResource('helpscout://conversations?page=1.5')
-        ).rejects.toThrow('page must be a number between 1 and 10000');
-      });
-
-      it('should handle all filter parameters', async () => {
-        const mockResponse = {
-          _embedded: { conversations: [] },
-          page: { size: 50, totalElements: 0 },
-          _links: {}
-        };
-
-        nock(baseURL)
-          .get('/conversations')
+      it('should send every filter as a v3 parameter and drop page and size', async () => {
+        const scope = nock(apiRoot)
+          .get('/v3/conversations')
           .query({
-            page: 1,
-            size: 50,
-            mailbox: '123',
+            inboxId: '123',
             status: 'closed',
             tag: 'urgent',
             modifiedSince: '2023-01-01T00:00:00Z'
           })
-          .reply(200, mockResponse);
+          .reply(200, { _embedded: { conversations: [] }, _links: {} });
 
         const resource = await resourceHandler.handleResource(
-          'helpscout://conversations?mailbox=123&status=closed&tag=urgent&modifiedSince=2023-01-01T00:00:00Z'
+          'helpscout://conversations?mailbox=123&status=closed&tag=urgent&modifiedSince=2023-01-01T00:00:00Z&page=2&size=25'
         );
+
+        expect(scope.isDone()).toBe(true);
         expect(resource).toBeDefined();
       });
     });

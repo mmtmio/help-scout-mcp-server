@@ -88,6 +88,7 @@ import {
 
 type ConversationStatus = 'active' | 'pending' | 'closed' | 'spam';
 const DEFAULT_CONVERSATION_STATUSES = ['active', 'pending', 'closed'] as const satisfies readonly ConversationStatus[];
+const V3_SEARCH_QUERY_MAX_LENGTH = 500;
 
 /**
  * Constants for tool operations
@@ -145,34 +146,21 @@ export class ToolHandler {
   }
 
   /**
-   * Append a createdAt date range to an existing Help Scout query string.
-   * Help Scout has no native createdAfter/createdBefore URL params, so we
-   * use query syntax: (createdAt:[start TO end]).
+   * v3 accepts only full UTC timestamps without milliseconds (2024-01-15T00:00:00Z):
+   * no partial dates, offsets or date math. The pattern check also keeps
+   * caller text out of the query clauses these dates are put in.
    */
-  private appendCreatedAtFilter(
-    existingQuery: string | undefined,
-    createdAfter?: string,
-    createdBefore?: string
-  ): string | undefined {
-    if (!createdAfter && !createdBefore) return existingQuery;
-
-    // Validate date format to prevent query injection and match Help Scout expectations
+  private toUtcTimestamp(date: string, name: string): string {
     const isoDatePattern = /^\d{4}-\d{2}-\d{2}(T[\d:.]+([+-]\d{2}:\d{2}|Z)?)?$/;
-    if (createdAfter && !isoDatePattern.test(createdAfter)) {
-      throw new Error(`Invalid createdAfter date format: ${createdAfter}. Expected ISO 8601 (e.g., 2024-01-15T00:00:00Z)`);
+    const parsed = new Date(/T[\d:.]+$/.test(date) ? `${date}Z` : date); // a time without a zone is UTC
+    if (!isoDatePattern.test(date) || Number.isNaN(parsed.getTime())) {
+      throw new Error(`Invalid ${name} date format: ${date}. Expected ISO 8601 (e.g., 2024-01-15T00:00:00Z)`);
     }
-    if (createdBefore && !isoDatePattern.test(createdBefore)) {
-      throw new Error(`Invalid createdBefore date format: ${createdBefore}. Expected ISO 8601 (e.g., 2024-01-15T00:00:00Z)`);
-    }
+    return parsed.toISOString().replace(/\.\d{3}Z$/, 'Z');
+  }
 
-    // Strip milliseconds (Help Scout rejects .xxx format)
-    const normalize = (d: string) => d.replace(/\.\d{3}(Z|[+-]\d{2}:\d{2})$/, '$1');
-    const start = createdAfter ? normalize(createdAfter) : '*';
-    const end = createdBefore ? normalize(createdBefore) : '*';
-    const clause = `(createdAt:[${start} TO ${end}])`;
-
-    if (!existingQuery) return clause;
-    return `(${existingQuery}) AND ${clause}`;
+  private quoteQueryValue(value: string): string {
+    return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
   }
 
   private normalizeApiDateParam(date: string | undefined): string | undefined {
@@ -379,7 +367,7 @@ export class ToolHandler {
     const tools: Tool[] = [
       {
         name: 'searchConversations',
-        description: 'Search and list conversations. Filter by status, date range, inbox, or tags, and search content with contentTerms/subjectTerms, email/emailDomain, customerIds, assignedTo, folderId, or conversationNumber. Searches all statuses by default.',
+        description: 'Search and list conversations. Filter by status, date range, inbox, or tags, and search content with contentTerms/subjectTerms, email/emailDomain, customerIds, assignedTo, or conversationNumber. Searches active, pending and closed by default. Uses Help Scout v3 with cursor pagination: pass nextCursor back as cursor for more. Folders cannot be filtered.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -399,15 +387,16 @@ export class ToolHandler {
             },
             email: {
               type: 'string',
-              description: 'Match conversations involving this email (to/cc/bcc or customer)',
+              description: "Match conversations by the customer's email address (not to/cc/bcc)",
             },
             emailDomain: {
               type: 'string',
-              description: 'Match conversations involving any email at this domain',
+              description: 'Match conversations by a customer email domain',
             },
             customerIds: {
               type: 'array',
               items: { type: 'integer', minimum: 0 },
+              maxItems: 20,
               description: 'Conversations belonging to these customer IDs (the customer->conversations bridge)',
             },
             hasAttachments: {
@@ -417,11 +406,6 @@ export class ToolHandler {
             inboxId: {
               type: 'string',
               description: 'Inbox (mailbox) ID from server instructions',
-            },
-            folderId: {
-              type: 'integer',
-              minimum: 0,
-              description: 'Filter by folder ID',
             },
             tag: {
               type: 'string',
@@ -440,7 +424,7 @@ export class ToolHandler {
             status: {
               type: 'string',
               enum: ['active', 'pending', 'closed', 'open', 'spam', 'all'],
-              description: 'Filter by status. Omit to search active+pending+closed (excludes spam).',
+              description: 'Filter by status. open is active+pending; all includes spam. Omit to search active+pending+closed (excludes spam).',
             },
             createdAfter: {
               type: 'string',
@@ -459,20 +443,18 @@ export class ToolHandler {
             },
             limit: {
               type: 'integer',
-              description: 'Maximum number of results (1-200)',
+              description: 'Results to fetch (1-200). Whole pages are fetched, so up to one page more can come back.',
               minimum: 1,
               maximum: 200,
               default: TOOL_CONSTANTS.DEFAULT_PAGE_SIZE,
             },
-            page: {
-              type: 'integer',
-              minimum: 1,
-              default: 1,
-              description: 'Page number',
+            cursor: {
+              type: 'string',
+              description: 'Cursor from nextCursor in a previous response. Repeat the same filters and sort with it.',
             },
             sort: {
               type: 'string',
-              enum: ['createdAt', 'modifiedAt', 'number', 'waitingSince', 'customerName', 'customerEmail', 'mailboxid', 'status', 'subject', 'score'],
+              enum: ['createdAt', 'modifiedAt', 'number', 'waitingSince'],
               default: TOOL_CONSTANTS.DEFAULT_SORT_FIELD,
               description: 'Sort field',
             },
@@ -624,22 +606,17 @@ export class ToolHandler {
       },
       {
         name: 'listCustomers',
-        description: 'List or search customers by name, query syntax, or dates. Defaults to v2 page-based pagination. Set useV3 (or pass a cursor) to use the v3 Customers API with cursor pagination, which also enables the email and createdSince filters.',
+        description: 'List or search customers by whole name, email, query syntax, or dates, newest first. Uses Help Scout v3 with cursor pagination: pass nextCursor back as cursor for more.',
         inputSchema: {
           type: 'object',
           properties: {
-            firstName: { type: 'string', description: 'Filter by first name' },
-            lastName: { type: 'string', description: 'Filter by last name' },
-            query: { type: 'string', description: 'Advanced query syntax, e.g. (email:"john@example.com")' },
-            mailbox: { type: 'number', description: 'Filter by inbox ID (v2 page path only)' },
+            firstName: { type: 'string', description: 'Whole first name, case-insensitive (John does not match Johnny)' },
+            lastName: { type: 'string', description: 'Whole last name, case-insensitive' },
+            query: { type: 'string', description: 'v3 Search Customers query syntax, e.g. (email:"john@example.com")' },
             modifiedSince: { type: 'string', description: 'ISO 8601 date - only customers modified after this date' },
-            sortField: { type: 'string', enum: ['createdAt', 'firstName', 'lastName', 'modifiedAt'], default: 'createdAt', description: 'Sort field (v2 page path only)' },
-            sortOrder: { type: 'string', enum: ['asc', 'desc'], default: 'desc', description: 'Sort order (v2 page path only)' },
-            page: { type: 'number', minimum: 1, default: 1, description: 'Page number for the default v2 page-based pagination (API returns 50 results per page)' },
-            useV3: { type: 'boolean', default: false, description: 'Route to the v3 Customers endpoint (cursor-based pagination). Implied when a cursor is supplied.' },
-            cursor: { type: 'string', description: 'Cursor for v3 pagination (from nextCursor in a previous v3 response). Supplying this forces the v3 path.' },
-            email: { type: 'string', description: 'Filter by email address. v3 path only (requires useV3 or cursor).' },
-            createdSince: { type: 'string', description: 'ISO 8601 date - only customers created after this date. v3 path only (requires useV3 or cursor).' },
+            cursor: { type: 'string', description: 'Cursor from nextCursor in a previous response. Repeat the same filters with it.' },
+            email: { type: 'string', description: 'Whole email address, case-insensitive' },
+            createdSince: { type: 'string', description: 'ISO 8601 date - only customers created after this date' },
           },
         },
       },
@@ -1596,128 +1573,85 @@ export class ToolHandler {
   private async searchConversations(args: unknown): Promise<CallToolResult> {
     const input = SearchConversationsInputSchema.parse(args);
 
-    const baseParams: Record<string, unknown> = {
-      page: input.page,
-      sortField: input.sort,
-      sortOrder: input.order,
-    };
-
-    // Compile the convenience filters into the documented query=() mini-language,
-    // then AND them with any raw `query` the caller supplied. This absorbs what
-    // the old advanced/comprehensive/structured search tools did, so callers get
-    // one tool instead of four.
-    const esc = (t: string): string => t.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    const clauses: string[] = [];
-    if (input.query) clauses.push(input.query);
-    if (input.contentTerms?.length) clauses.push(input.contentTerms.map(t => `body:"${esc(t)}"`).join(' OR '));
-    if (input.subjectTerms?.length) clauses.push(input.subjectTerms.map(t => `subject:"${esc(t)}"`).join(' OR '));
-    if (input.email) clauses.push(`email:"${esc(input.email)}"`);
-    if (input.emailDomain) clauses.push(`email:"${esc(input.emailDomain.replace(/^@/, ''))}"`);
-    if (input.customerIds?.length) clauses.push(input.customerIds.map(id => `customerIds:${id}`).join(' OR '));
-    if (input.hasAttachments) clauses.push('attachments:true');
-    if (input.assignedTo === -1) clauses.push('assigned:"Unassigned"');
-    if (clauses.length) {
-      baseParams.query = clauses.length === 1 ? clauses[0] : clauses.map(c => `(${c})`).join(' AND ');
+    if (input.folderId !== undefined) {
+      throw new Error('folderId is not supported: the Help Scout v3 conversation endpoints cannot filter by folder.');
     }
 
-    // Documented top-level structured filters.
-    if (input.folderId !== undefined) baseParams.folder = input.folderId;
-    if (typeof input.assignedTo === 'number' && input.assignedTo >= 0) baseParams.assigned_to = input.assignedTo;
-    if (input.conversationNumber !== undefined) baseParams.number = input.conversationNumber;
-    if (input.modifiedSince) baseParams.modifiedSince = input.modifiedSince;
-
-    // Apply inbox scoping: explicit inboxId > default > all inboxes
     const effectiveInboxId = input.inboxId || config.helpscout.defaultInboxId;
-    if (effectiveInboxId) {
-      baseParams.mailbox = effectiveInboxId;
+    if (effectiveInboxId && !/^\d+(,\d+)*$/.test(effectiveInboxId)) {
+      throw new Error(`Invalid inbox ID: ${effectiveInboxId}. Inbox IDs are numeric.`);
     }
+    const tags = input.tag?.split(',').map(tag => tag.trim()).filter(Boolean) ?? [];
+    const assignedId = typeof input.assignedTo === 'number' && input.assignedTo >= 0 ? input.assignedTo : undefined;
+    const modifiedSince = input.modifiedSince ? this.toUtcTimestamp(input.modifiedSince, 'modifiedSince') : undefined;
+    // v3 List reads `open` as active+pending; `all` is every status, spam included.
+    const statuses: string[] = input.status === 'open'
+      ? ['active', 'pending']
+      : input.status ? [input.status] : [...DEFAULT_CONVERSATION_STATUSES];
 
-    if (input.tag) baseParams.tag = input.tag;
+    // Filters v3 List has no parameter for need v3 Search. Compile them into its
+    // query mini-language and AND them with any raw `query` the caller supplied.
+    const searchClauses: string[] = [];
+    if (input.query) searchClauses.push(input.query);
+    if (input.contentTerms?.length) searchClauses.push(input.contentTerms.map(t => `body:${this.quoteQueryValue(t)}`).join(' OR '));
+    if (input.subjectTerms?.length) searchClauses.push(input.subjectTerms.map(t => `subject:${this.quoteQueryValue(t)}`).join(' OR '));
+    if (input.email) searchClauses.push(`email:${this.quoteQueryValue(input.email)}`);
+    if (input.emailDomain) searchClauses.push(`email:${this.quoteQueryValue(input.emailDomain.replace(/^@/, ''))}`);
+    if (input.customerIds?.length) searchClauses.push(input.customerIds.map(id => `contactId:${id}`).join(' OR '));
+    if (input.hasAttachments) searchClauses.push('attachments:true');
+    if (input.assignedTo === -1) searchClauses.push('assigned:"Unassigned"');
+    if (input.createdAfter || input.createdBefore) {
+      const start = input.createdAfter ? this.toUtcTimestamp(input.createdAfter, 'createdAfter') : '*';
+      const end = input.createdBefore ? this.toUtcTimestamp(input.createdBefore, 'createdBefore') : '*';
+      searchClauses.push(`createdAt:[${start} TO ${end}]`);
+    }
+    const useSearch = searchClauses.length > 0;
 
-    const queryWithDate = this.appendCreatedAtFilter(
-      baseParams.query as string | undefined,
-      input.createdAfter,
-      input.createdBefore
-    );
-    if (queryWithDate) baseParams.query = queryWithDate;
-
-    let conversations: Conversation[] = [];
-    let searchedStatuses: string[];
-    let pagination: unknown = null;
-
-    let singleStatusLimited = false;
-    if (input.status) {
-      // Explicit status: single API call, preserving page/nextPage semantics.
-      // The v2 API returns fixed 25-item pages and ignores size=, so `limit`
-      // acts as a per-call cap here: slice below 25 and flag it, and callers
-      // wanting more than one page follow nextPage.
-      const response = await getClient().get<PaginatedResponse<Conversation>>('/conversations', {
-        ...baseParams,
-        status: input.status,
-      });
-      conversations = response._embedded?.conversations || [];
-      const requestedLimit = input.limit || 50;
-      if (conversations.length > requestedLimit) {
-        conversations = conversations.slice(0, requestedLimit);
-        singleStatusLimited = true;
+    let endpoint: string;
+    let params: Record<string, unknown>;
+    if (useSearch) {
+      // v3 Search takes no typed filters (they return 400) and has no default
+      // status, so every filter, status included, becomes a clause.
+      const clauses = [...searchClauses];
+      if (effectiveInboxId) clauses.push(effectiveInboxId.split(',').map(id => `inboxId:${id}`).join(' OR '));
+      if (tags.length) clauses.push(tags.map(tag => `tag:${this.quoteQueryValue(tag)}`).join(' OR '));
+      if (assignedId !== undefined) clauses.push(`assignedId:${assignedId}`);
+      if (input.conversationNumber !== undefined) clauses.push(`number:${input.conversationNumber}`);
+      if (modifiedSince) clauses.push(`modifiedAt:[${modifiedSince} TO *]`);
+      if (input.status !== 'all') clauses.push(statuses.length === 1 ? `status:${statuses[0]}` : `status:(${statuses.join(' OR ')})`);
+      const query = clauses.length === 1 ? clauses[0] : clauses.map(clause => `(${clause})`).join(' AND ');
+      if (query.length > V3_SEARCH_QUERY_MAX_LENGTH) {
+        throw new Error(`The compiled search query is ${query.length} characters; Help Scout allows ${V3_SEARCH_QUERY_MAX_LENGTH}. Use fewer terms or customer IDs.`);
       }
-      searchedStatuses = [input.status];
-      pagination = response.page;
+      endpoint = this.buildV3ApiUrl('/conversations/search');
+      params = { query };
     } else {
-      const statusResult = await this.searchConversationStatusSet(
-        baseParams,
-        DEFAULT_CONVERSATION_STATUSES,
-        input.limit || 50,
-      );
-      conversations = statusResult.conversations;
-      searchedStatuses = statusResult.searchedStatuses;
-      pagination = statusResult.pagination;
-      logger.info('Multi-status search completed', {
-        statusesSearched: searchedStatuses,
-        failedStatuses: statusResult.pagination.errors,
-        totalResults: conversations.length,
-        totalAvailable: statusResult.pagination.errors ? 'partial failure' : statusResult.pagination.totalAvailable
-      });
+      endpoint = this.buildV3ApiUrl('/conversations');
+      params = {
+        inboxId: effectiveInboxId,
+        status: statuses.join(','),
+        tag: tags.length ? tags.join(',') : undefined,
+        assignedId,
+        number: input.conversationNumber,
+        modifiedSince,
+      };
     }
+    params.sortField = input.sort;
+    params.sortOrder = input.order;
 
-    // Apply client-side createdBefore filtering
-    // NOTE: Help Scout API doesn't support createdBefore natively, so this filters after fetching
-    // Pagination is rebuilt below to distinguish filtered count from API total
-    let clientSideFiltered = false;
-    const originalPagination = pagination;
-
-    if (input.createdBefore) {
-      const filterResult = this.applyCreatedBeforeFilter(conversations, input.createdBefore, 'searchConversations');
-      conversations = filterResult.filtered;
-      clientSideFiltered = filterResult.wasFiltered;
-
-      if (clientSideFiltered) {
-        // Rebuild pagination to show both filtered and pre-filter counts
-        if (input.status) {
-          // Single-status path: originalPagination is Help Scout's page object with totalElements
-          pagination = this.buildFilteredPagination(
-            conversations.length,
-            originalPagination as { totalElements?: number } | undefined,
-            true
-          );
-        } else {
-          // Multi-status path: originalPagination has our custom merged structure
-          const merged = originalPagination as {
-            totalAvailable?: number;
-            totalByStatus?: Record<string, number>;
-            errors?: Array<{ status: string; message: string; code: string }>;
-            note?: string;
-          } | null;
-          pagination = {
-            totalResults: conversations.length,
-            totalAvailable: merged?.totalAvailable,
-            totalByStatus: merged?.totalByStatus,
-            errors: merged?.errors,
-            note: `Client-side createdBefore filter applied to merged results. totalResults shows filtered count (${conversations.length}), totalAvailable shows pre-filter total (${merged?.totalAvailable}). ${merged?.note || ''}`
-          };
-        }
-      }
-    }
+    // Whole pages until `limit` is reached, so nextCursor never skips a result.
+    let conversations: Conversation[] = [];
+    let cursor = input.cursor;
+    let nextCursor: string | undefined;
+    do {
+      const response = await getClient().get<{
+        _embedded?: { conversations?: Conversation[] };
+        _links?: { next?: { href: string } };
+      }>(endpoint, { ...params, cursor });
+      conversations.push(...(response._embedded?.conversations || []));
+      nextCursor = this.extractV3NextCursor(response._links);
+      cursor = nextCursor;
+    } while (nextCursor && conversations.length < input.limit);
 
     // Apply field selection if specified
     if (input.fields && input.fields.length > 0) {
@@ -1734,16 +1668,15 @@ export class ToolHandler {
 
     const results = {
       results: this.redactConversationListContent(conversations),
-      pagination,
-      nextPage: input.status ? getNextPage(originalPagination as { number?: number; totalPages?: number } | undefined) : null,
+      returnedCount: conversations.length,
+      nextCursor,
+      pagination: { type: 'cursor', hasNext: Boolean(nextCursor) },
       searchInfo: {
-        query: input.query,
-        statusesSearched: searchedStatuses,
+        endpoint: useSearch ? 'v3 Search Conversations' : 'v3 List Conversations',
+        ...(useSearch ? { query: params.query } : {}),
+        statusesSearched: input.status === 'all' ? ['all'] : statuses,
         inboxScope: this.formatInboxScope(effectiveInboxId, input.inboxId),
-        ...(singleStatusLimited ? {
-          limitApplied: `Results capped at limit=${input.limit || 50}; use nextPage for more`,
-        } : {}),
-        clientSideFiltering: clientSideFiltered ? 'createdBefore filter applied after API fetch - see pagination.totalResults for filtered count and pagination.totalAvailable for API total' : undefined,
+        paging: 'Whole pages are fetched until limit is reached, so results can exceed limit by up to one page. For more, call again with the same filters and sort and cursor set to nextCursor.',
         searchGuidance: conversations.length === 0 ? [
           'If no results found, try:',
           '1. Broaden search terms or extend time range',
@@ -3106,205 +3039,11 @@ export class ToolHandler {
   }
 
   /**
-   * Apply client-side createdBefore filter (Help Scout API does not support this natively).
-   * Returns filtered conversations and metadata about what was removed.
-   */
-  private applyCreatedBeforeFilter(
-    conversations: Conversation[],
-    createdBefore: string,
-    context: string
-  ): { filtered: Conversation[]; wasFiltered: boolean; removedCount: number } {
-    const beforeDate = new Date(createdBefore);
-    if (isNaN(beforeDate.getTime())) {
-      throw new Error(`Invalid createdBefore date format: ${createdBefore}. Expected ISO 8601 format (e.g., 2023-01-15T00:00:00Z)`);
-    }
-
-    const originalCount = conversations.length;
-    const filtered = conversations.filter(conv => new Date(conv.createdAt) < beforeDate);
-    const removedCount = originalCount - filtered.length;
-
-    if (removedCount > 0) {
-      logger.warn(`Client-side createdBefore filter applied - ${context}`, {
-        originalCount,
-        filteredCount: filtered.length,
-        removedCount,
-        note: 'Help Scout API does not support createdBefore parameter natively'
-      });
-    }
-
-    return { filtered, wasFiltered: removedCount > 0, removedCount };
-  }
-
-  /**
    * Build inbox scope description string for response metadata.
    */
   private formatInboxScope(effectiveInboxId: string | undefined, explicitInboxId: string | undefined): string {
     if (!effectiveInboxId) return 'ALL inboxes';
     return explicitInboxId ? `Specific inbox: ${effectiveInboxId}` : `Default inbox: ${effectiveInboxId}`;
-  }
-
-  /**
-   * Build pagination info that distinguishes filtered count from API total.
-   * Used when createdBefore client-side filtering modifies a single API response.
-   */
-  private buildFilteredPagination(
-    filteredCount: number,
-    apiPage: { totalElements?: number } | undefined,
-    wasFiltered: boolean
-  ): unknown {
-    if (!wasFiltered) return apiPage;
-    return {
-      totalResults: filteredCount,
-      totalAvailable: apiPage?.totalElements,
-      note: `Results filtered client-side by createdBefore. totalResults shows filtered count (${filteredCount}), totalAvailable shows pre-filter API total (${apiPage?.totalElements}).`
-    };
-  }
-
-  private async searchConversationStatusSet(
-    baseParams: Record<string, unknown>,
-    statuses: readonly ConversationStatus[],
-    limit: number,
-  ): Promise<{
-    conversations: Conversation[];
-    pagination: {
-      totalResults: number;
-      totalAvailable?: number;
-      totalByStatus?: Record<string, number>;
-      errors?: Array<{ status: string; message: string; code: string }>;
-      note: string;
-    };
-    searchedStatuses: string[];
-  }> {
-    const results = await Promise.allSettled(
-      statuses.map(status =>
-        getClient().get<PaginatedResponse<Conversation>>('/conversations', {
-          ...baseParams,
-          status,
-        })
-      )
-    );
-
-    const conversations: Conversation[] = [];
-    const seenIds = new Set<number>();
-    const failedStatuses: Array<{ status: string; message: string; code: string }> = [];
-    const totalByStatus: Record<string, number> = {};
-    let totalAvailable = 0;
-
-    for (const [index, result] of results.entries()) {
-      const statusName = statuses[index];
-
-      if (result.status === 'fulfilled') {
-        const statusTotal = result.value.page?.totalElements || 0;
-        totalByStatus[statusName] = statusTotal;
-        totalAvailable += statusTotal;
-
-        for (const conversation of result.value._embedded?.conversations || []) {
-          if (!seenIds.has(conversation.id)) {
-            seenIds.add(conversation.id);
-            conversations.push(conversation);
-          }
-        }
-        continue;
-      }
-
-      const reason = result.reason;
-      if (!isApiError(reason)) {
-        throw reason;
-      }
-      if (reason.code === 'UNAUTHORIZED' || reason.code === 'INVALID_INPUT') {
-        throw reason;
-      }
-
-      failedStatuses.push({
-        status: statusName,
-        message: reason.message,
-        code: reason.code,
-      });
-
-      logger.error('Status search failed - partial results will be returned', {
-        status: statusName,
-        errorCode: reason.code,
-        message: reason.message,
-        note: 'This status will be excluded from results'
-      });
-    }
-
-    const searchedStatuses = failedStatuses.length > 0
-      ? statuses.filter(status => !failedStatuses.some(failure => failure.status === status))
-      : [...statuses];
-
-    const sortField = typeof baseParams.sortField === 'string' ? baseParams.sortField : TOOL_CONSTANTS.DEFAULT_SORT_FIELD;
-    const sortOrder = typeof baseParams.sortOrder === 'string' ? baseParams.sortOrder : TOOL_CONSTANTS.DEFAULT_SORT_ORDER;
-    conversations.sort((a, b) => this.compareConversationsForSort(a, b, sortField, sortOrder));
-    const limitedConversations = conversations.slice(0, limit);
-
-    return {
-      conversations: limitedConversations,
-      searchedStatuses,
-      pagination: {
-        totalResults: limitedConversations.length,
-        totalAvailable: Object.keys(totalByStatus).length > 0 ? totalAvailable : undefined,
-        totalByStatus: Object.keys(totalByStatus).length > 0 ? totalByStatus : undefined,
-        errors: failedStatuses.length > 0 ? failedStatuses : undefined,
-        note: failedStatuses.length > 0
-          ? `[WARNING] ${failedStatuses.length} status(es) failed - results incomplete! Failed: ${failedStatuses.map(f => `${f.status} (${f.code})`).join(', ')}. Totals reflect successful statuses only.`
-          : `Merged results from ${Object.keys(totalByStatus).length} statuses. Returned ${limitedConversations.length} of ${totalAvailable} total conversations.`,
-      },
-    };
-  }
-
-  private compareConversationsForSort(
-    a: Conversation,
-    b: Conversation,
-    sortField: string,
-    sortOrder: string,
-  ): number {
-    const direction = sortOrder.toLowerCase() === 'asc' ? 1 : -1;
-    const aValue = this.getConversationSortValue(a, sortField);
-    const bValue = this.getConversationSortValue(b, sortField);
-    let comparison: number;
-
-    if (sortField === 'number' || sortField === 'mailboxId') {
-      comparison = Number(aValue ?? 0) - Number(bValue ?? 0);
-    } else if (this.isConversationDateSortField(sortField)) {
-      comparison = Date.parse(String(aValue ?? '')) - Date.parse(String(bValue ?? ''));
-    } else {
-      comparison = String(aValue ?? '').localeCompare(String(bValue ?? ''), undefined, { numeric: true });
-    }
-
-    if (Number.isNaN(comparison) || comparison === 0) {
-      comparison = a.id - b.id;
-    }
-
-    return comparison * direction;
-  }
-
-  private getConversationSortValue(conversation: Conversation, sortField: string): unknown {
-    const record = conversation as unknown as Record<string, unknown>;
-    const customer = this.toRecord(record.customer);
-    const mailbox = this.toRecord(record.mailbox);
-
-    switch (sortField) {
-      case 'customerName': {
-        const explicitName = this.asString(customer?.name ?? record.customerName);
-        if (explicitName) return explicitName;
-        return [this.asString(customer?.firstName), this.asString(customer?.lastName)]
-          .filter(Boolean)
-          .join(' ');
-      }
-      case 'customerEmail':
-        return customer?.email ?? record.customerEmail;
-      case 'mailboxId':
-        return mailbox?.id ?? record.mailboxId;
-      case 'modifiedAt':
-        return record.modifiedAt ?? record.updatedAt;
-      default:
-        return record[sortField];
-    }
-  }
-
-  private isConversationDateSortField(sortField: string): boolean {
-    return ['createdAt', 'modifiedAt', 'updatedAt', 'waitingSince', 'closedAt'].includes(sortField);
   }
 
   private toRecord(value: unknown): Record<string, unknown> | undefined {
@@ -3393,53 +3132,7 @@ export class ToolHandler {
 
   private async listCustomers(args: unknown): Promise<CallToolResult> {
     const input = ListCustomersInputSchema.parse(args);
-
-    // v3 cursor path: requested explicitly via useV3 or implied by a cursor.
-    // The v3 Customers API uses cursor-based pagination (_links.next) and adds
-    // the email/createdSince filters that the v2 page path does not support.
-    if (input.useV3 || input.cursor) {
-      const v3Params: Record<string, unknown> = {
-        firstName: input.firstName,
-        lastName: input.lastName,
-        email: input.email,
-        query: input.query,
-        modifiedSince: this.normalizeApiDateParam(input.modifiedSince),
-        createdSince: this.normalizeApiDateParam(input.createdSince),
-        cursor: input.cursor,
-      };
-
-      const { customers, links, nextCursor } = await this.fetchCustomersV3(v3Params);
-
-      return {
-        content: [{
-          type: 'text',
-          text: JSON.stringify({
-            results: customers.map(c => this.formatCustomer(c)),
-            returnedCount: customers.length,
-            links,
-            nextCursor,
-            pagination: { type: 'cursor', hasNext: Boolean(nextCursor) },
-            note: 'v3 API uses cursor-based pagination. Pass nextCursor value back as cursor parameter for more results.',
-            usage: 'Use customer.id with getCustomer for full profile with sub-resources.',
-          }, null, 2),
-        }],
-      };
-    }
-
-    // v2 API: page size is fixed at 50, 'size' param is not documented/supported
-    const params: Record<string, unknown> = {
-      page: input.page,
-      sortField: input.sortField,
-      sortOrder: input.sortOrder,
-      firstName: input.firstName,
-      lastName: input.lastName,
-      query: input.query,
-      mailbox: input.mailbox,
-      modifiedSince: this.normalizeApiDateParam(input.modifiedSince),
-    };
-
-    const response = await getClient().get<PaginatedResponse<Customer>>('/customers', params);
-    const customers = response._embedded?.customers || [];
+    const { customers, nextCursor } = await this.fetchCustomersV3(input);
 
     // Slim view: strip _links and _embedded to keep response concise for browsing.
     // Use getCustomer for the full profile with all sub-resources.
@@ -3461,8 +3154,9 @@ export class ToolHandler {
         text: JSON.stringify({
           results: slimResults,
           returnedCount: customers.length,
-          pagination: response.page,
-          nextPage: getNextPage(response.page),
+          nextCursor,
+          pagination: { type: 'cursor', hasNext: Boolean(nextCursor) },
+          note: 'Pass nextCursor back as cursor, with the same filters, for more results.',
           usage: 'Use customer.id with getCustomer for full profile (includes emails, phones, address, etc.), or with searchConversations(customerIds) for their conversations.',
         }, null, 2),
       }],
@@ -3484,42 +3178,61 @@ export class ToolHandler {
     }
   }
 
-  private async fetchCustomersV3(params: Record<string, unknown>): Promise<{
-    customers: Customer[];
-    links?: { self?: { href: string }; first?: { href: string }; next?: { href: string } };
-    nextCursor?: string;
-  }> {
-    const v3Url = this.buildV3ApiUrl('/customers');
-    const v3Response = await getClient().get<{
-      _embedded: { customers: Customer[] };
-      _links?: { self?: { href: string }; first?: { href: string }; next?: { href: string } };
-    }>(v3Url, params);
+  // v3 List Customers takes typed filters but no query. v3 Search Customers takes
+  // only query and cursor, so with a query the typed filters become its clauses.
+  private async fetchCustomersV3(filters: {
+    firstName?: string;
+    lastName?: string;
+    email?: string;
+    modifiedSince?: string;
+    createdSince?: string;
+    query?: string;
+    cursor?: string;
+  }): Promise<{ customers: Customer[]; nextCursor?: string }> {
+    const modifiedSince = filters.modifiedSince ? this.toUtcTimestamp(filters.modifiedSince, 'modifiedSince') : undefined;
+    const createdSince = filters.createdSince ? this.toUtcTimestamp(filters.createdSince, 'createdSince') : undefined;
 
-    const customers = v3Response._embedded?.customers || [];
-    const nextCursor = this.extractV3NextCursor(v3Response._links);
+    let url: string;
+    let params: Record<string, unknown>;
+    if (filters.query) {
+      const clauses = [filters.query];
+      if (filters.firstName) clauses.push(`firstName:${this.quoteQueryValue(filters.firstName)}`);
+      if (filters.lastName) clauses.push(`lastName:${this.quoteQueryValue(filters.lastName)}`);
+      if (filters.email) clauses.push(`email:${this.quoteQueryValue(filters.email)}`);
+      if (modifiedSince) clauses.push(`modifiedAt:[${modifiedSince} TO *]`);
+      if (createdSince) clauses.push(`createdAt:[${createdSince} TO *]`);
+      url = this.buildV3ApiUrl('/customers/search');
+      params = {
+        query: clauses.length === 1 ? clauses[0] : clauses.map(clause => `(${clause})`).join(' AND '),
+        cursor: filters.cursor,
+      };
+    } else {
+      url = this.buildV3ApiUrl('/customers');
+      params = {
+        firstName: filters.firstName,
+        lastName: filters.lastName,
+        email: filters.email,
+        modifiedSince,
+        createdSince,
+        cursor: filters.cursor,
+      };
+    }
+
+    const response = await getClient().get<{
+      _embedded?: { customers?: Customer[] };
+      _links?: { next?: { href: string } };
+    }>(url, params);
 
     return {
-      customers,
-      links: v3Response._links,
-      nextCursor,
+      customers: response._embedded?.customers || [],
+      nextCursor: this.extractV3NextCursor(response._links),
     };
   }
 
   // NAS-728: v3 Customer search with email filter
   private async searchCustomersByEmail(args: unknown): Promise<CallToolResult> {
     const input = SearchCustomersByEmailInputSchema.parse(args);
-
-    const params: Record<string, unknown> = {
-      email: input.email,
-      firstName: input.firstName,
-      lastName: input.lastName,
-      query: input.query,
-      modifiedSince: this.normalizeApiDateParam(input.modifiedSince),
-      createdSince: this.normalizeApiDateParam(input.createdSince),
-      cursor: input.cursor,
-    };
-
-    const { customers, nextCursor } = await this.fetchCustomersV3(params);
+    const { customers, nextCursor } = await this.fetchCustomersV3(input);
 
     return {
       content: [{

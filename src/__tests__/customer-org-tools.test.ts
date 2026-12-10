@@ -151,53 +151,144 @@ describe('Customer & Organization Tools', () => {
   });
 
   describe('listCustomers', () => {
-    it('should list customers with pagination', async () => {
-      nock(baseURL)
-        .get('/customers')
-        .query(true)
+    const apiRoot = 'https://api.helpscout.net';
+
+    it('should list customers from v3 List Customers with a slim view and cursor pagination', async () => {
+      const scope = nock(apiRoot)
+        .get('/v3/customers')
+        .query(actual => Object.keys(actual).length === 0)
         .reply(200, {
           _embedded: {
             customers: [
-              { id: 1, firstName: 'John', lastName: 'Doe', createdAt: '2024-01-01T00:00:00Z', updatedAt: '2024-01-01T00:00:00Z' },
+              { id: 1, firstName: 'John', lastName: 'Doe', createdAt: '2024-01-01T00:00:00Z', updatedAt: '2024-01-01T00:00:00Z',
+                _embedded: { emails: [{ id: 1, value: 'john@example.com', type: 'work' }] },
+                _links: { self: { href: 'https://api.helpscout.net/v3/customers/1' } } },
               { id: 2, firstName: 'Jane', lastName: 'Smith', createdAt: '2024-02-01T00:00:00Z', updatedAt: '2024-02-01T00:00:00Z' },
             ],
           },
-          page: { size: 50, totalElements: 2, totalPages: 1, number: 1 },
+          _links: { next: { href: 'https://api.helpscout.net/v3/customers?cursor=cursor-2' } },
         });
 
       const result = await toolHandler.callTool(makeRequest('listCustomers', {}));
       const data = parseResult(result);
 
+      expect(scope.isDone()).toBe(true);
       expect(data.results).toHaveLength(2);
-      expect(data.pagination.totalElements).toBe(2);
+      expect(data.results[0].primaryEmail).toBe('john@example.com');
+      expect(data.results[0]._links).toBeUndefined();
+      expect(data.results[0]._embedded).toBeUndefined();
+      expect(data.returnedCount).toBe(2);
+      expect(data.nextCursor).toBe('cursor-2');
+      expect(data.pagination).toEqual({ type: 'cursor', hasNext: true });
     });
 
-    it('should filter by firstName', async () => {
-      nock(baseURL)
-        .get('/customers')
-        .query(true)
+    it('should send typed filters to v3 List Customers when there is no query', async () => {
+      const scope = nock(apiRoot)
+        .get('/v3/customers')
+        .query({
+          firstName: 'Jane',
+          lastName: 'Doe',
+          email: 'jane@example.com',
+          modifiedSince: '2024-06-01T00:00:00Z',
+          createdSince: '2024-01-01T00:00:00Z',
+          cursor: 'cursor-1',
+        })
         .reply(200, {
           _embedded: {
             customers: [
-              { id: 1, firstName: 'John', lastName: 'Doe', createdAt: '2024-01-01T00:00:00Z', updatedAt: '2024-01-01T00:00:00Z' },
+              { id: 1, firstName: 'Jane', lastName: 'Doe', createdAt: '2024-01-01T00:00:00Z', updatedAt: '2024-06-01T00:00:00Z' },
             ],
           },
-          page: { size: 50, totalElements: 1, totalPages: 1, number: 1 },
+          _links: { self: { href: 'https://api.helpscout.net/v3/customers?cursor=cursor-1' } },
         });
 
-      const result = await toolHandler.callTool(makeRequest('listCustomers', { firstName: 'John' }));
+      const result = await toolHandler.callTool(makeRequest('listCustomers', {
+        firstName: 'Jane',
+        lastName: 'Doe',
+        email: 'jane@example.com',
+        modifiedSince: '2024-06-01',
+        createdSince: '2024-01-01T00:00:00.000Z',
+        cursor: 'cursor-1',
+      }));
       const data = parseResult(result);
 
+      expect(scope.isDone()).toBe(true);
+      expect(data.results[0].firstName).toBe('Jane');
+      expect(data.nextCursor).toBeUndefined();
+      expect(data.pagination).toEqual({ type: 'cursor', hasNext: false });
+    });
+
+    it('should compile typed filters into the query for v3 Search Customers when a query is given', async () => {
+      const scope = nock(apiRoot)
+        .get('/v3/customers/search')
+        .query({
+          query: '(company:"Acme") AND (email:"jane@example.com") AND (createdAt:[2024-01-01T00:00:00Z TO *])',
+          cursor: 'cursor-1',
+        })
+        .reply(200, {
+          _embedded: {
+            customers: [
+              { id: 1, firstName: 'Jane', lastName: 'Doe', createdAt: '2024-01-01T00:00:00Z', updatedAt: '2024-06-01T00:00:00Z' },
+            ],
+          },
+          _links: { next: { href: 'https://api.helpscout.net/v3/customers/search?cursor=cursor-2' } },
+        });
+
+      const result = await toolHandler.callTool(makeRequest('listCustomers', {
+        query: 'company:"Acme"',
+        email: 'jane@example.com',
+        createdSince: '2024-01-01',
+        cursor: 'cursor-1',
+      }));
+      const data = parseResult(result);
+
+      expect(scope.isDone()).toBe(true);
       expect(data.results).toHaveLength(1);
-      expect(data.results[0].firstName).toBe('John');
+      expect(data.nextCursor).toBe('cursor-2');
+    });
+
+    it('should return an empty v3 customer result shape', async () => {
+      nock(apiRoot)
+        .get('/v3/customers')
+        .query({ firstName: 'Nobody' })
+        .reply(200, {
+          _embedded: { customers: [] },
+          _links: { self: { href: 'https://api.helpscout.net/v3/customers' } },
+        });
+
+      const result = await toolHandler.callTool(makeRequest('listCustomers', { firstName: 'Nobody' }));
+      const data = parseResult(result);
+
+      expect(data.results).toEqual([]);
+      expect(data.returnedCount).toBe(0);
+      expect(data.nextCursor).toBeUndefined();
+    });
+
+    it('should reject whitespace-only cursors before making a request', async () => {
+      const scope = nock(apiRoot).get('/v3/customers').query(true).reply(200, { _embedded: { customers: [] } });
+
+      const result = await toolHandler.callTool(makeRequest('listCustomers', { cursor: '   ' }));
+
+      expect(result.isError).toBe(true);
+      expect(scope.isDone()).toBe(false);
+    });
+
+    it('should reject an invalid modifiedSince date before making a request', async () => {
+      const scope = nock(apiRoot).get('/v3/customers').query(true).reply(200, { _embedded: { customers: [] } });
+
+      const result = await toolHandler.callTool(makeRequest('listCustomers', { modifiedSince: 'last week' }));
+
+      expect(result.isError).toBe(true);
+      expect((result.content[0] as { text: string }).text).toContain('Invalid modifiedSince date format');
+      expect(scope.isDone()).toBe(false);
     });
   });
 
   describe('searchCustomersByEmail', () => {
-    it('should search customers via v3 API', async () => {
-      nock('https://api.helpscout.net')
+    it('should search customers via v3 List Customers with the email filter', async () => {
+      const scope = nock('https://api.helpscout.net')
         .get('/v3/customers')
-        .query(true)
+        .query({ email: 'jane@example.com' })
         .reply(200, {
           _embedded: {
             customers: [
@@ -211,10 +302,28 @@ describe('Customer & Organization Tools', () => {
       const result = await toolHandler.callTool(makeRequest('searchCustomersByEmail', { email: 'jane@example.com' }));
       const data = parseResult(result);
 
+      expect(scope.isDone()).toBe(true);
       expect(data.results).toHaveLength(1);
       expect(data.results[0].firstName).toBe('Jane');
       expect(data.returnedCount).toBe(1);
       expect(data.nextCursor).toBe('abc');
+    });
+
+    it('should route to v3 Search Customers with the email as a clause when a query is given', async () => {
+      const scope = nock('https://api.helpscout.net')
+        .get('/v3/customers/search')
+        .query({ query: '(lastName:"Doe") AND (email:"jane@example.com")' })
+        .reply(200, { _embedded: { customers: [] } });
+
+      const result = await toolHandler.callTool(makeRequest('searchCustomersByEmail', {
+        email: 'jane@example.com',
+        query: 'lastName:"Doe"',
+      }));
+      const data = parseResult(result);
+
+      expect(scope.isDone()).toBe(true);
+      expect(data.searchedEmail).toBe('jane@example.com');
+      expect(data.returnedCount).toBe(0);
     });
 
     it('should leave searched email and customer data visible when message content redaction is enabled', async () => {
@@ -256,101 +365,6 @@ describe('Customer & Organization Tools', () => {
 
       expect(data.results).toHaveLength(0);
       expect(data.returnedCount).toBe(0);
-    });
-  });
-
-  describe('listCustomers - v3 cursor path', () => {
-    it('should route to the v3 endpoint with official filters and cursor links when a cursor is supplied', async () => {
-      nock('https://api.helpscout.net')
-        .get('/v3/customers')
-        .query((query) => (
-          query.firstName === 'Jane' &&
-          query.lastName === 'Doe' &&
-          query.email === 'jane@example.com' &&
-          query.createdSince === '2024-01-01T00:00:00Z' &&
-          query.modifiedSince === '2024-06-01T00:00:00Z' &&
-          query.query === '(email:"jane@example.com")' &&
-          query.cursor === 'cursor-1'
-        ))
-        .reply(200, {
-          _embedded: {
-            customers: [
-              { id: 1, firstName: 'Jane', lastName: 'Doe', createdAt: '2024-01-01T00:00:00Z', updatedAt: '2024-06-01T00:00:00Z',
-                _embedded: { emails: [{ id: 1, value: 'jane@example.com', type: 'work' }] } },
-            ],
-          },
-          _links: {
-            self: { href: 'https://api.helpscout.net/v3/customers?cursor=cursor-1' },
-            first: { href: 'https://api.helpscout.net/v3/customers' },
-            next: { href: 'https://api.helpscout.net/v3/customers?cursor=cursor-2' },
-          },
-        });
-
-      const result = await toolHandler.callTool(makeRequest('listCustomers', {
-        firstName: 'Jane',
-        lastName: 'Doe',
-        email: 'jane@example.com',
-        createdSince: '2024-01-01T00:00:00Z',
-        modifiedSince: '2024-06-01T00:00:00Z',
-        query: '(email:"jane@example.com")',
-        cursor: 'cursor-1',
-      }));
-      const data = parseResult(result);
-
-      expect(data.results).toHaveLength(1);
-      expect(data.results[0].firstName).toBe('Jane');
-      expect(data.returnedCount).toBe(1);
-      expect(data.links.next.href).toContain('cursor-2');
-      expect(data.nextCursor).toBe('cursor-2');
-      expect(data.pagination.type).toBe('cursor');
-    });
-
-    it('should route to the v3 endpoint when useV3 is set without a cursor', async () => {
-      nock('https://api.helpscout.net')
-        .get('/v3/customers')
-        .query((query) => query.email === 'jane@example.com')
-        .reply(200, {
-          _embedded: {
-            customers: [
-              { id: 1, firstName: 'Jane', lastName: 'Doe', createdAt: '2024-01-01T00:00:00Z', updatedAt: '2024-06-01T00:00:00Z' },
-            ],
-          },
-          _links: { self: { href: 'https://api.helpscout.net/v3/customers' } },
-        });
-
-      const result = await toolHandler.callTool(makeRequest('listCustomers', {
-        useV3: true,
-        email: 'jane@example.com',
-      }));
-      const data = parseResult(result);
-
-      expect(data.results).toHaveLength(1);
-      expect(data.pagination.type).toBe('cursor');
-    });
-
-    it('should return an empty v3 customer result shape', async () => {
-      nock('https://api.helpscout.net')
-        .get('/v3/customers')
-        .query(true)
-        .reply(200, {
-          _embedded: { customers: [] },
-          _links: { self: { href: 'https://api.helpscout.net/v3/customers' } },
-        });
-
-      const result = await toolHandler.callTool(makeRequest('listCustomers', { useV3: true, firstName: 'Nobody' }));
-      const data = parseResult(result);
-
-      expect(data.results).toEqual([]);
-      expect(data.returnedCount).toBe(0);
-      expect(data.links.self.href).toContain('/v3/customers');
-      expect(data.nextCursor).toBeUndefined();
-    });
-
-    it('should reject whitespace-only cursors before making a request', async () => {
-      const result = await toolHandler.callTool(makeRequest('listCustomers', { cursor: '   ' }));
-
-      expect(result.isError).toBe(true);
-      expect(nock.isDone()).toBe(false);
     });
   });
 

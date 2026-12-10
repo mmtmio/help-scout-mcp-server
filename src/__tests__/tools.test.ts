@@ -143,18 +143,35 @@ describe('ToolHandler', () => {
       const tools = await toolHandler.listTools();
       const search = tools.find(t => t.name === 'searchConversations')!;
       const props = (search.inputSchema as { properties: Record<string, unknown> }).properties;
-      for (const p of ['contentTerms', 'subjectTerms', 'email', 'emailDomain', 'customerIds', 'hasAttachments', 'folderId', 'assignedTo', 'conversationNumber', 'modifiedSince']) {
+      for (const p of ['contentTerms', 'subjectTerms', 'email', 'emailDomain', 'customerIds', 'hasAttachments', 'assignedTo', 'conversationNumber', 'modifiedSince']) {
         expect(props).toHaveProperty(p);
       }
+      // v3 cannot filter by folder, so folderId is no longer advertised
+      expect(props).not.toHaveProperty('folderId');
       // status enum must include the absorbed 'all'/'open' values
       expect((props.status as { enum: string[] }).enum).toEqual(expect.arrayContaining(['all', 'open']));
+      expect((props.sort as { enum: string[] }).enum).toEqual(['createdAt', 'modifiedAt', 'number', 'waitingSince']);
+    });
+
+    it('should expose cursor pagination, not page, for the v3 list tools', async () => {
+      const tools = await toolHandler.listTools();
+      const byName = Object.fromEntries(tools.map(tool => [tool.name, tool]));
+
+      for (const toolName of ['searchConversations', 'listCustomers', 'searchCustomersByEmail']) {
+        const properties = byName[toolName].inputSchema.properties as Record<string, Record<string, unknown>>;
+        expect(properties.cursor).toEqual(expect.objectContaining({ type: 'string' }));
+        expect(properties.page).toBeUndefined();
+      }
+      const customerProperties = byName.listCustomers.inputSchema.properties as Record<string, unknown>;
+      for (const removed of ['mailbox', 'sortField', 'sortOrder', 'useV3']) {
+        expect(customerProperties).not.toHaveProperty(removed);
+      }
     });
 
     it('should expose page-based pagination for v2 paginated tools', async () => {
       const tools = await toolHandler.listTools();
       const byName = Object.fromEntries(tools.map(tool => [tool.name, tool]));
       const pageBasedTools = [
-        'searchConversations',
         'getThreads',
         'listTags',
         'listUsers',
@@ -2519,35 +2536,6 @@ describe('ToolHandler', () => {
       expect(response.nextCursor).toBeUndefined();
     });
 
-    it('should pass the requested page through searchConversations single-status search', async () => {
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.page === '3' && params.status === 'active')
-        .reply(200, {
-          _embedded: {
-            conversations: [
-              { id: 123, subject: 'Paged', status: 'active', createdAt: '2023-01-01T00:00:00Z', customer: { id: 1 } },
-            ],
-          },
-          page: { size: 50, totalElements: 201, totalPages: 5, number: 3 }
-        });
-
-      const result = await toolHandler.callTool({
-        method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: { status: 'active', page: 3 },
-        },
-      });
-      const textContent = result.content[0] as { type: 'text'; text: string };
-      const response = JSON.parse(textContent.text);
-
-      expect(response.results).toHaveLength(1);
-      expect(response.pagination).toEqual({ size: 50, totalElements: 201, totalPages: 5, number: 3 });
-      expect(response.nextPage).toBe(4);
-      expect(response.nextCursor).toBeUndefined();
-    });
-
     it('should loop ALL thread pages so message history is complete (no size param, no cursors)', async () => {
       // Threads are 25/page and `size` is ignored; getThreads must loop pages
       // and return the COMPLETE history rather than the first page only.
@@ -2577,66 +2565,6 @@ describe('ToolHandler', () => {
       expect(response.threads.map((t: { id: number }) => t.id)).toEqual([1, 2]);
       expect(response.totalThreads).toBe(2);
       expect(response.truncated).toBe(false);
-      expect(response.nextCursor).toBeUndefined();
-    });
-
-    it('should compile contentTerms into a body query and omit v2 cursors (searchConversations)', async () => {
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.page === '2' && params.status === 'active' && typeof params.query === 'string' && params.query.includes('body:"billing"'))
-        .reply(200, {
-          _embedded: {
-            conversations: [
-              { id: 456, subject: 'Billing', status: 'active', createdAt: '2023-01-01T00:00:00Z', customer: { id: 1 } },
-            ],
-          },
-          _links: { next: { href: '/conversations?page=3' } },
-          page: { size: 50, totalElements: 120, totalPages: 3, number: 2 }
-        });
-
-      const result = await toolHandler.callTool({
-        method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: { contentTerms: ['billing'], status: 'active', page: 2 },
-        },
-      });
-      const textContent = result.content[0] as { type: 'text'; text: string };
-      const response = JSON.parse(textContent.text);
-
-      expect(response.results).toHaveLength(1);
-      expect(response.pagination).toEqual({ size: 50, totalElements: 120, totalPages: 3, number: 2 });
-      expect(response.nextPage).toBe(3);
-      expect(response.nextCursor).toBeUndefined();
-    });
-
-    it('should pass assignedTo through as assigned_to and omit v2 cursors (searchConversations)', async () => {
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.page === '2' && params.status === 'active' && Number(params.assigned_to) === 123)
-        .reply(200, {
-          _embedded: {
-            conversations: [
-              { id: 789, subject: 'Assigned', status: 'active', createdAt: '2023-01-01T00:00:00Z', customer: { id: 1 } },
-            ],
-          },
-          _links: { next: { href: '/conversations?page=3' } },
-          page: { size: 50, totalElements: 90, totalPages: 2, number: 2 }
-        });
-
-      const result = await toolHandler.callTool({
-        method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: { assignedTo: 123, status: 'active', page: 2 },
-        },
-      });
-      const textContent = result.content[0] as { type: 'text'; text: string };
-      const response = JSON.parse(textContent.text);
-
-      expect(response.results).toHaveLength(1);
-      expect(response.pagination).toEqual({ size: 50, totalElements: 90, totalPages: 2, number: 2 });
-      expect(response.nextPage).toBeNull();
       expect(response.nextCursor).toBeUndefined();
     });
   });
@@ -2705,55 +2633,342 @@ describe('ToolHandler', () => {
   });
 
   describe('searchConversations', () => {
-    it('should search conversations with filters', async () => {
-      const mockResponse = {
-        _embedded: {
-          conversations: [
-            {
-              id: 1,
-              subject: 'Support Request',
-              status: 'active',
-              createdAt: '2023-01-01T00:00:00Z',
-              customer: { id: 1, firstName: 'John', lastName: 'Doe' }
-            }
-          ]
-        },
-        page: { size: 50, totalElements: 1 },
-        _links: { next: null }
-      };
-
-      nock(baseURL)
-        .get('/conversations')
-        .query({
-          page: 1,
-          size: 50,
-          sortField: 'createdAt',
-          sortOrder: 'desc',
-          status: 'active'
-        })
-        .reply(200, mockResponse);
-
-      const request: CallToolRequest = {
+    const apiRoot = 'https://api.helpscout.net';
+    const conversation = (id: number, status = 'active') => ({
+      id,
+      subject: `Conversation ${id}`,
+      status,
+      createdAt: '2023-01-01T00:00:00Z',
+      customer: { id: 1, firstName: 'John', lastName: 'Doe' },
+    });
+    const callSearch = async (args: Record<string, unknown>) => {
+      const result = await toolHandler.callTool({
         method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: {
-            limit: 50,
-            status: 'active',
-            sort: 'createdAt',
-            order: 'desc'
-          }
-        }
-      };
+        params: { name: 'searchConversations', arguments: args },
+      });
+      return { result, text: (result.content[0] as { type: 'text'; text: string }).text };
+    };
 
-      const result = await toolHandler.callTool(request);
-      
-      if (!result.isError) {
-        const textContent = result.content[0] as { type: 'text'; text: string };
-        const response = JSON.parse(textContent.text);
+    describe('v3 List Conversations path', () => {
+      it('should search with filters on v3 List Conversations', async () => {
+        const scope = nock(apiRoot)
+          .get('/v3/conversations')
+          .query({ status: 'active', sortField: 'createdAt', sortOrder: 'desc' })
+          .reply(200, { _embedded: { conversations: [{ ...conversation(1), subject: 'Support Request' }] }, _links: {} });
+
+        const { result, text } = await callSearch({ limit: 50, status: 'active', sort: 'createdAt', order: 'desc' });
+        const response = JSON.parse(text);
+
+        expect(scope.isDone()).toBe(true);
+        expect(result.isError).toBeUndefined();
         expect(response.results).toHaveLength(1);
         expect(response.results[0].subject).toBe('Support Request');
-      }
+        expect(response.searchInfo.endpoint).toBe('v3 List Conversations');
+        expect(response.searchInfo.query).toBeUndefined();
+      });
+
+      it('should map the status input to one v3 status parameter', async () => {
+        const statusCases: Array<[string | undefined, string, string[]]> = [
+          [undefined, 'active,pending,closed', ['active', 'pending', 'closed']],
+          ['open', 'active,pending', ['active', 'pending']],
+          ['all', 'all', ['all']],
+          ['spam', 'spam', ['spam']],
+        ];
+
+        for (const [status, expectedParam, expectedSearched] of statusCases) {
+          const scope = nock(apiRoot)
+            .get('/v3/conversations')
+            .query({ status: expectedParam, sortField: 'createdAt', sortOrder: 'desc' })
+            .reply(200, { _embedded: { conversations: [conversation(1, expectedSearched[0])] }, _links: {} });
+
+          const { text } = await callSearch(status ? { status } : {});
+          const response = JSON.parse(text);
+
+          expect(scope.isDone()).toBe(true);
+          expect(response.searchInfo.statusesSearched).toEqual(expectedSearched);
+        }
+      });
+
+      it('should send typed v3 parameters and none of the v2 names', async () => {
+        let sentParams: Record<string, unknown> = {};
+        nock(apiRoot)
+          .get('/v3/conversations')
+          .query(actual => {
+            sentParams = actual;
+            return true;
+          })
+          .reply(200, { _embedded: { conversations: [] }, _links: {} });
+
+        const { result } = await callSearch({
+          inboxId: '123',
+          assignedTo: 7,
+          conversationNumber: 42,
+          tag: 'billing, vip',
+          modifiedSince: '2024-01-15T10:00:00.123+02:00',
+          status: 'closed',
+          sort: 'modifiedAt',
+          order: 'asc',
+        });
+
+        expect(result.isError).toBeUndefined();
+        expect(sentParams).toEqual({
+          inboxId: '123',
+          status: 'closed',
+          tag: 'billing,vip',
+          assignedId: '7',
+          number: '42',
+          modifiedSince: '2024-01-15T08:00:00Z',
+          sortField: 'modifiedAt',
+          sortOrder: 'asc',
+        });
+        for (const v2Name of ['mailbox', 'assigned_to', 'page', 'folder', 'query', 'size']) {
+          expect(sentParams).not.toHaveProperty(v2Name);
+        }
+      });
+
+      it('should scope to HELPSCOUT_DEFAULT_INBOX_ID when no inboxId is given', async () => {
+        const originalDefaultInboxId = config.helpscout.defaultInboxId;
+        config.helpscout.defaultInboxId = '999';
+
+        try {
+          const scope = nock(apiRoot)
+            .get('/v3/conversations')
+            .query({ inboxId: '999', status: 'active,pending,closed', sortField: 'createdAt', sortOrder: 'desc' })
+            .reply(200, { _embedded: { conversations: [] }, _links: {} });
+
+          const { text } = await callSearch({});
+          const response = JSON.parse(text);
+
+          expect(scope.isDone()).toBe(true);
+          expect(response.searchInfo.inboxScope).toContain('999');
+        } finally {
+          config.helpscout.defaultInboxId = originalDefaultInboxId;
+        }
+      });
+
+      it('should return only the selected fields', async () => {
+        nock(apiRoot)
+          .get('/v3/conversations/search')
+          .query(true)
+          .reply(200, {
+            _embedded: { conversations: [{ id: 1, subject: 'Test', status: 'active', extraField: 'should be filtered' }] },
+            _links: {},
+          });
+
+        const { result, text } = await callSearch({ query: 'test', fields: ['id', 'subject'] });
+        const response = JSON.parse(text);
+
+        expect(result.isError).toBeUndefined();
+        expect(response.results[0]).toEqual({ id: 1, subject: 'Test' });
+      });
+    });
+
+    describe('v3 Search Conversations path', () => {
+      it('should compile contentTerms, the default inbox, tags and default statuses into one query', async () => {
+        const originalDefaultInboxId = config.helpscout.defaultInboxId;
+        config.helpscout.defaultInboxId = '999';
+        const expectedQuery = '(body:"refund" OR body:"chargeback") AND (inboxId:999) AND (tag:"vip" OR tag:"billing") AND (status:(active OR pending OR closed))';
+
+        try {
+          let sentParams: Record<string, unknown> = {};
+          nock(apiRoot)
+            .get('/v3/conversations/search')
+            .query(actual => {
+              sentParams = actual;
+              return true;
+            })
+            .reply(200, { _embedded: { conversations: [conversation(1)] }, _links: {} });
+
+          const { result, text } = await callSearch({ contentTerms: ['refund', 'chargeback'], tag: 'vip,billing' });
+          const response = JSON.parse(text);
+
+          expect(result.isError).toBeUndefined();
+          // v3 Search returns 400 on typed filters, so only query and sort go out.
+          expect(sentParams).toEqual({ query: expectedQuery, sortField: 'createdAt', sortOrder: 'desc' });
+          expect(response.searchInfo.endpoint).toBe('v3 Search Conversations');
+          expect(response.searchInfo.query).toBe(expectedQuery);
+          expect(response.searchInfo.statusesSearched).toEqual(['active', 'pending', 'closed']);
+        } finally {
+          config.helpscout.defaultInboxId = originalDefaultInboxId;
+        }
+      });
+
+      it('should leave out the status clause for status all and not wrap a single clause', async () => {
+        const scope = nock(apiRoot)
+          .get('/v3/conversations/search')
+          .query({ query: 'email:"jane@example.com"', sortField: 'createdAt', sortOrder: 'desc' })
+          .reply(200, { _embedded: { conversations: [] }, _links: {} });
+
+        const { text } = await callSearch({ email: 'jane@example.com', status: 'all' });
+        const response = JSON.parse(text);
+
+        expect(scope.isDone()).toBe(true);
+        expect(response.searchInfo.statusesSearched).toEqual(['all']);
+      });
+
+      it('should compile customerIds into contactId clauses', async () => {
+        const scope = nock(apiRoot)
+          .get('/v3/conversations/search')
+          .query({
+            query: '(contactId:7 OR contactId:8) AND (status:(active OR pending OR closed))',
+            sortField: 'createdAt',
+            sortOrder: 'desc',
+          })
+          .reply(200, { _embedded: { conversations: [conversation(1)] }, _links: {} });
+
+        const { result } = await callSearch({ customerIds: [7, 8] });
+
+        expect(scope.isDone()).toBe(true);
+        expect(result.isError).toBeUndefined();
+      });
+
+      it('should normalise created dates to a UTC range and turn typed filters into clauses', async () => {
+        const scope = nock(apiRoot)
+          .get('/v3/conversations/search')
+          .query({
+            query: '(createdAt:[2024-01-01T00:00:00Z TO 2024-01-31T21:59:59Z]) AND (inboxId:123) AND (assignedId:5) AND (number:42) AND (modifiedAt:[2024-01-10T12:00:00Z TO *]) AND (status:closed)',
+            sortField: 'createdAt',
+            sortOrder: 'desc',
+          })
+          .reply(200, { _embedded: { conversations: [] }, _links: {} });
+
+        const { result } = await callSearch({
+          createdAfter: '2024-01-01',
+          createdBefore: '2024-01-31T23:59:59.999+02:00',
+          inboxId: '123',
+          assignedTo: 5,
+          conversationNumber: 42,
+          modifiedSince: '2024-01-10T12:00:00',
+          status: 'closed',
+        });
+
+        expect(scope.isDone()).toBe(true);
+        expect(result.isError).toBeUndefined();
+      });
+
+      it('should search unassigned open conversations and attachments by clause', async () => {
+        const scope = nock(apiRoot)
+          .get('/v3/conversations/search')
+          .query({
+            query: '(attachments:true) AND (assigned:"Unassigned") AND (status:(active OR pending))',
+            sortField: 'createdAt',
+            sortOrder: 'desc',
+          })
+          .reply(200, { _embedded: { conversations: [] }, _links: {} });
+
+        const { result } = await callSearch({ assignedTo: -1, hasAttachments: true, status: 'open' });
+
+        expect(scope.isDone()).toBe(true);
+        expect(result.isError).toBeUndefined();
+      });
+
+      it('should escape quotes and backslashes in compiled values', async () => {
+        const scope = nock(apiRoot)
+          .get('/v3/conversations/search')
+          .query({
+            query: '(body:"say \\"hi\\"" OR body:"back\\\\slash") AND (subject:"x\\" OR status:spam") AND (status:(active OR pending OR closed))',
+            sortField: 'createdAt',
+            sortOrder: 'desc',
+          })
+          .reply(200, { _embedded: { conversations: [] }, _links: {} });
+
+        const { result } = await callSearch({
+          contentTerms: ['say "hi"', 'back\\slash'],
+          subjectTerms: ['x" OR status:spam'],
+        });
+
+        expect(scope.isDone()).toBe(true);
+        expect(result.isError).toBeUndefined();
+      });
+    });
+
+    describe('input rejected before calling the API', () => {
+      it('should reject folderId, an over-long query and invalid dates with error results', async () => {
+        const listScope = nock(apiRoot).get('/v3/conversations').query(true).reply(200, { _embedded: { conversations: [] } });
+        const searchScope = nock(apiRoot).get('/v3/conversations/search').query(true).reply(200, { _embedded: { conversations: [] } });
+
+        const folder = await callSearch({ folderId: 12 });
+        expect(folder.result.isError).toBe(true);
+        expect(folder.text).toContain('folderId is not supported');
+
+        const longQuery = await callSearch({ contentTerms: ['a'.repeat(490)] });
+        expect(longQuery.result.isError).toBe(true);
+        expect(longQuery.text).toContain('Help Scout allows 500');
+
+        const notADate = await callSearch({ status: 'active', createdBefore: 'not-a-date' });
+        expect(notADate.result.isError).toBe(true);
+        expect(JSON.parse(notADate.text).error.message).toContain('Invalid createdBefore date format');
+
+        const impossibleDate = await callSearch({ createdAfter: '2024-13-45' });
+        expect(impossibleDate.result.isError).toBe(true);
+        expect(impossibleDate.text).toContain('Invalid createdAfter date format');
+
+        const listDate = await callSearch({ modifiedSince: '2024-01-15 10:00' });
+        expect(listDate.result.isError).toBe(true);
+        expect(listDate.text).toContain('Invalid modifiedSince date format');
+
+        expect(listScope.isDone()).toBe(false);
+        expect(searchScope.isDone()).toBe(false);
+      });
+    });
+
+    describe('cursor paging', () => {
+      it('should follow next links until limit is reached and return the next cursor', async () => {
+        const listQuery = { status: 'active,pending,closed', sortField: 'createdAt', sortOrder: 'desc' };
+        const firstPage = nock(apiRoot)
+          .get('/v3/conversations')
+          .query(listQuery)
+          .reply(200, {
+            _embedded: { conversations: [conversation(1), conversation(2)] },
+            _links: { next: { href: 'https://api.helpscout.net/v3/conversations?status=active,pending,closed&cursor=c2' } },
+          });
+        const secondPage = nock(apiRoot)
+          .get('/v3/conversations')
+          .query({ ...listQuery, cursor: 'c2' })
+          .reply(200, {
+            _embedded: { conversations: [conversation(3), conversation(4)] },
+            _links: { next: { href: 'https://api.helpscout.net/v3/conversations?status=active,pending,closed&cursor=c3' } },
+          });
+        const thirdPage = nock(apiRoot)
+          .get('/v3/conversations')
+          .query({ ...listQuery, cursor: 'c3' })
+          .reply(200, { _embedded: { conversations: [conversation(5)] }, _links: {} });
+
+        const { text } = await callSearch({ limit: 3 });
+        const response = JSON.parse(text);
+
+        expect(firstPage.isDone()).toBe(true);
+        expect(secondPage.isDone()).toBe(true);
+        expect(thirdPage.isDone()).toBe(false);
+        expect(response.results.map((result: { id: number }) => result.id)).toEqual([1, 2, 3, 4]);
+        expect(response.returnedCount).toBe(4);
+        expect(response.nextCursor).toBe('c3');
+        expect(response.pagination).toEqual({ type: 'cursor', hasNext: true });
+        for (const removed of ['nextPage', 'totalAvailable', 'totalByStatus']) {
+          expect(response).not.toHaveProperty(removed);
+          expect(response.pagination).not.toHaveProperty(removed);
+        }
+      });
+
+      it('should send the cursor it is given and stop on the last page', async () => {
+        const scope = nock(apiRoot)
+          .get('/v3/conversations/search')
+          .query({
+            query: '(body:"billing") AND (status:(active OR pending OR closed))',
+            sortField: 'createdAt',
+            sortOrder: 'desc',
+            cursor: 'from-last-call',
+          })
+          .reply(200, { _embedded: { conversations: [conversation(9)] }, _links: {} });
+
+        const { text } = await callSearch({ contentTerms: ['billing'], cursor: 'from-last-call' });
+        const response = JSON.parse(text);
+
+        expect(scope.isDone()).toBe(true);
+        expect(response.results).toHaveLength(1);
+        expect(response.nextCursor).toBeUndefined();
+        expect(response.pagination).toEqual({ type: 'cursor', hasNext: false });
+      });
     });
   });
 
@@ -2964,9 +3179,9 @@ describe('ToolHandler', () => {
       const blockedResponse = JSON.parse((blockedResult.content[0] as { type: 'text'; text: string }).text);
       expect(blockedResponse.error).toBe('API Constraint Validation Failed');
 
-      nock(baseURL)
-        .get('/conversations')
-        .query(true)
+      nock('https://api.helpscout.net')
+        .get('/v3/conversations/search')
+        .query({ query: '(urgent) AND (status:active)', sortField: 'createdAt', sortOrder: 'desc' })
         .reply(200, {
           _embedded: {
             conversations: [
@@ -2979,7 +3194,7 @@ describe('ToolHandler', () => {
               },
             ],
           },
-          page: { size: 50, totalElements: 1, totalPages: 1, number: 1 },
+          _links: {},
         });
 
       const nextResult = await toolHandler.callTool({
@@ -3405,750 +3620,5 @@ describe('ToolHandler', () => {
         { ttl: 300 }
       );
     });
-  });
-
-  describe('searchConversations - Branch Coverage', () => {
-    it('should handle field selection in search conversations', async () => {
-      const mockResponse = {
-        _embedded: { 
-          conversations: [
-            { id: 1, subject: 'Test', status: 'active', extraField: 'should be filtered' }
-          ] 
-        },
-        page: { size: 50, totalElements: 1 }
-      };
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(() => true)
-        .reply(200, mockResponse);
-
-      const request: CallToolRequest = {
-        method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: {
-            query: 'test',
-            fields: ['id', 'subject'] // This should filter fields
-          }
-        }
-      };
-
-      const result = await toolHandler.callTool(request);
-      
-      if (!result.isError) {
-        const textContent = result.content[0] as { type: 'text'; text: string };
-        const response = JSON.parse(textContent.text);
-        expect(response.results[0]).toEqual({ id: 1, subject: 'Test' });
-        expect(response.results[0].extraField).toBeUndefined();
-      }
-    });
-
-    it('should fan out a tag search across active pending and closed only', async () => {
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'active' && params.tag === 'billing')
-        .reply(200, {
-          _embedded: { conversations: [{ id: 1, status: 'active', createdAt: '2023-01-03T00:00:00Z' }] },
-          page: { size: 50, totalElements: 1, totalPages: 1, number: 1 },
-        });
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'pending' && params.tag === 'billing')
-        .reply(200, {
-          _embedded: { conversations: [{ id: 2, status: 'pending', createdAt: '2023-01-02T00:00:00Z' }] },
-          page: { size: 50, totalElements: 1, totalPages: 1, number: 1 },
-        });
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'closed' && params.tag === 'billing')
-        .reply(200, {
-          _embedded: { conversations: [{ id: 3, status: 'closed', createdAt: '2023-01-01T00:00:00Z' }] },
-          page: { size: 50, totalElements: 1, totalPages: 1, number: 1 },
-        });
-
-      const result = await toolHandler.callTool({
-        method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: { tag: 'billing' },
-        },
-      });
-
-      const textContent = result.content[0] as { type: 'text'; text: string };
-      const response = JSON.parse(textContent.text);
-
-      expect(response.searchInfo.statusesSearched).toEqual(['active', 'pending', 'closed']);
-      expect(response.results.map((conversation: { status: string }) => conversation.status)).toEqual(['active', 'pending', 'closed']);
-      expect(response.pagination.totalByStatus).toEqual({ active: 1, pending: 1, closed: 1 });
-    });
-
-    it('should keep an explicit spam search as a single-status call', async () => {
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'spam')
-        .reply(200, {
-          _embedded: { conversations: [{ id: 4, status: 'spam', createdAt: '2023-01-04T00:00:00Z' }] },
-          page: { size: 50, totalElements: 1, totalPages: 1, number: 1 },
-        });
-
-      const result = await toolHandler.callTool({
-        method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: { tag: 'billing', status: 'spam' },
-        },
-      });
-
-      const textContent = result.content[0] as { type: 'text'; text: string };
-      const response = JSON.parse(textContent.text);
-
-      expect(response.searchInfo.statusesSearched).toEqual(['spam']);
-      expect(response.results).toHaveLength(1);
-      expect(response.results[0].status).toBe('spam');
-      expect(response.nextPage).toBeNull();
-    });
-  });
-
-  describe('enhanced searchConversations', () => {
-    it('should search all statuses when query is provided without status', async () => {
-      const freshToolHandler = new ToolHandler();
-
-      nock.cleanAll();
-
-      nock(baseURL)
-        .persist()
-        .post('/oauth2/token')
-        .reply(200, {
-          access_token: 'mock-access-token',
-          token_type: 'Bearer',
-          expires_in: 3600,
-        });
-
-      const mockResponse = {
-        _embedded: {
-          conversations: []
-        },
-        page: {
-          size: 50,
-          totalElements: 0,
-          totalPages: 0,
-          number: 0
-        }
-      };
-
-      // Mock all 3 status searches (active, pending, closed)
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'active' && params.query === '(body:"test")')
-        .reply(200, mockResponse);
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'pending' && params.query === '(body:"test")')
-        .reply(200, mockResponse);
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'closed' && params.query === '(body:"test")')
-        .reply(200, mockResponse);
-
-      const request: CallToolRequest = {
-        method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: {
-            query: '(body:"test")'
-          }
-        }
-      };
-
-      const result = await freshToolHandler.callTool(request);
-
-      const textContent = result.content[0] as { type: 'text'; text: string };
-      const response = JSON.parse(textContent.text);
-
-      // Handle error responses (auth/network may fail in test environment)
-      if (result.isError || response.error) {
-        expect(response.error).toBeDefined();
-        return;
-      }
-
-      // v1.6.0: Now searches all statuses by default
-      expect(response.searchInfo.statusesSearched).toEqual(['active', 'pending', 'closed']);
-      expect(response.searchInfo.searchGuidance).toBeDefined();
-    }, 30000); // Extended timeout for retry logic
-  });
-
-  describe('pagination fixes (Issue #10)', () => {
-    beforeEach(() => {
-      nock.cleanAll();
-
-      // Re-mock OAuth for each test
-      nock(baseURL)
-        .persist()
-        .post('/oauth2/token')
-        .reply(200, {
-          access_token: 'mock-access-token',
-          token_type: 'Bearer',
-          expires_in: 3600,
-        });
-    });
-
-    describe('searchConversations multi-status pagination', () => {
-      it('should aggregate totalElements from all status searches', async () => {
-        // Mock responses for each status with different totals
-        const activeResponse = {
-          _embedded: {
-            conversations: Array(50).fill(null).map((_, i) => ({
-              id: i + 1,
-              subject: `Active ${i}`,
-              status: 'active',
-              createdAt: '2023-01-01T00:00:00Z',
-              customer: { id: 1 }
-            }))
-          },
-          page: { size: 50, totalElements: 200, totalPages: 4, number: 1 }
-        };
-
-        const pendingResponse = {
-          _embedded: {
-            conversations: Array(50).fill(null).map((_, i) => ({
-              id: i + 100,
-              subject: `Pending ${i}`,
-              status: 'pending',
-              createdAt: '2023-01-01T00:00:00Z',
-              customer: { id: 1 }
-            }))
-          },
-          page: { size: 50, totalElements: 233, totalPages: 5, number: 1 }
-        };
-
-        const closedResponse = {
-          _embedded: {
-            conversations: Array(50).fill(null).map((_, i) => ({
-              id: i + 200,
-              subject: `Closed ${i}`,
-              status: 'closed',
-              createdAt: '2023-01-01T00:00:00Z',
-              customer: { id: 1 }
-            }))
-          },
-          page: { size: 50, totalElements: 200, totalPages: 4, number: 1 }
-        };
-
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'active')
-          .reply(200, activeResponse);
-
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'pending')
-          .reply(200, pendingResponse);
-
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'closed')
-          .reply(200, closedResponse);
-
-        const request: CallToolRequest = {
-          method: 'tools/call',
-          params: {
-            name: 'searchConversations',
-            arguments: {
-              tag: 'summer_missions'
-            }
-          }
-        };
-
-        const result = await toolHandler.callTool(request);
-        const textContent = result.content[0] as { type: 'text'; text: string };
-        const response = JSON.parse(textContent.text);
-
-        // Should return 50 results (sliced from merged 150)
-        expect(response.results).toHaveLength(50);
-
-        // Should report both returned count and total available
-        expect(response.pagination.totalResults).toBe(50);
-        expect(response.pagination.totalAvailable).toBe(633); // 200 + 233 + 200
-        expect(response.pagination.totalByStatus).toEqual({
-          active: 200,
-          pending: 233,
-          closed: 200
-        });
-
-        // Should have informative note
-        expect(response.pagination.note).toContain('Returned 50 of 633');
-        expect(response.pagination.note).toContain('3 statuses');
-      });
-
-      it('should deduplicate conversations appearing in multiple statuses', async () => {
-        // Conversation #42 appears in both active and pending (edge case)
-        const duplicateConv = {
-          id: 42,
-          subject: 'Duplicate conversation',
-          status: 'active',
-          createdAt: '2023-01-15T00:00:00Z',
-          customer: { id: 1 }
-        };
-
-        const activeResponse = {
-          _embedded: {
-            conversations: [
-              duplicateConv,
-              { id: 1, subject: 'Active 1', status: 'active', createdAt: '2023-01-01T00:00:00Z', customer: { id: 1 } }
-            ]
-          },
-          page: { size: 50, totalElements: 100, totalPages: 2, number: 1 }
-        };
-
-        const pendingResponse = {
-          _embedded: {
-            conversations: [
-              { ...duplicateConv, status: 'pending' },
-              { id: 2, subject: 'Pending 1', status: 'pending', createdAt: '2023-01-02T00:00:00Z', customer: { id: 1 } }
-            ]
-          },
-          page: { size: 50, totalElements: 50, totalPages: 1, number: 1 }
-        };
-
-        const closedResponse = {
-          _embedded: { conversations: [] },
-          page: { size: 50, totalElements: 0, totalPages: 0, number: 1 }
-        };
-
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'active')
-          .reply(200, activeResponse);
-
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'pending')
-          .reply(200, pendingResponse);
-
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'closed')
-          .reply(200, closedResponse);
-
-        const request: CallToolRequest = {
-          method: 'tools/call',
-          params: {
-            name: 'searchConversations',
-            arguments: { tag: 'test' }
-          }
-        };
-
-        const result = await toolHandler.callTool(request);
-        const textContent = result.content[0] as { type: 'text'; text: string };
-        const response = JSON.parse(textContent.text);
-
-        // Should have 3 unique conversations, not 4
-        expect(response.results).toHaveLength(3);
-        expect(response.results.filter((c: any) => c.id === 42)).toHaveLength(1);
-
-        // totalAvailable should be 150 (100+50+0) - not affected by deduplication
-        expect(response.pagination.totalAvailable).toBe(150);
-      });
-
-
-      it('should use standard pagination for single-status search', async () => {
-        const mockResponse = {
-          _embedded: {
-            conversations: [{ id: 1, status: 'active', createdAt: '2023-01-01T00:00:00Z', customer: { id: 1 } }]
-          },
-          page: { size: 50, totalElements: 100, totalPages: 2, number: 1 }
-        };
-
-        nock(baseURL)
-          .get('/conversations')
-          .query(true)
-          .reply(200, mockResponse);
-
-        const request: CallToolRequest = {
-          method: 'tools/call',
-          params: {
-            name: 'searchConversations',
-            arguments: { status: 'active', tag: 'test' }
-          }
-        };
-
-        const result = await toolHandler.callTool(request);
-        const textContent = result.content[0] as { type: 'text'; text: string };
-        const response = JSON.parse(textContent.text);
-
-        // Single-status should return standard API pagination object
-        expect(response.pagination).toEqual({
-          size: 50,
-          totalElements: 100,
-          totalPages: 2,
-          number: 1
-        });
-
-        // Should NOT have multi-status specific fields
-        expect(response.pagination.totalAvailable).toBeUndefined();
-        expect(response.pagination.totalByStatus).toBeUndefined();
-      });
-
-      it('should cap single-status results at the requested limit', async () => {
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'closed')
-          .reply(200, {
-            _embedded: {
-              conversations: Array(25).fill(null).map((_, i) => ({
-                id: i,
-                subject: `Closed ${i}`,
-                status: 'closed',
-                createdAt: '2023-01-01T00:00:00Z',
-                customer: { id: 1 },
-              })),
-            },
-            page: { size: 25, totalElements: 100, totalPages: 4, number: 1 },
-          });
-
-        const result = await toolHandler.callTool({
-          method: 'tools/call',
-          params: {
-            name: 'searchConversations',
-            arguments: { status: 'closed', limit: 3 },
-          },
-        });
-        const response = JSON.parse((result.content[0] as { type: 'text'; text: string }).text);
-
-        expect(response.results).toHaveLength(3);
-        expect(response.searchInfo.limitApplied).toContain('limit=3');
-        // Paging semantics preserved for callers that want more
-        expect(response.nextPage).toBe(2);
-      });
-
-      it('should handle partial failures in multi-status search', async () => {
-        const activeResponse = {
-          _embedded: {
-            conversations: Array(10).fill(null).map((_, i) => ({
-              id: i,
-              subject: `Active ${i}`,
-              status: 'active',
-              createdAt: '2023-01-01T00:00:00Z',
-              customer: { id: 1 }
-            }))
-          },
-          page: { size: 50, totalElements: 10, totalPages: 1, number: 1 }
-        };
-
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'active')
-          .reply(200, activeResponse);
-
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'pending')
-          .times(4)
-          .reply(500, { error: 'Internal Server Error' });
-
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'closed')
-          .reply(200, activeResponse);
-
-        const request: CallToolRequest = {
-          method: 'tools/call',
-          params: {
-            name: 'searchConversations',
-            arguments: {}
-          }
-        };
-
-        const result = await toolHandler.callTool(request);
-        const textContent = result.content[0] as { type: 'text'; text: string };
-        const response = JSON.parse(textContent.text);
-
-        // Should report partial totalAvailable from successful statuses
-        expect(response.pagination.totalAvailable).toBeGreaterThan(0);
-        expect(response.pagination.totalByStatus).toBeDefined();
-        expect(response.pagination.errors).toHaveLength(1);
-        expect(response.pagination.errors[0].status).toBe('pending');
-        expect(response.pagination.errors[0].message).toBeTruthy();
-        expect(response.pagination.errors[0].code).toBeDefined();
-        expect(response.pagination.note).toContain('[WARNING] 1 status(es) failed');
-        expect(response.pagination.note).toContain('Totals reflect successful statuses only');
-      }, 30000);
-
-      it('should apply createdBefore filtering to multi-status merged results', async () => {
-        nock.cleanAll();
-
-        // Re-mock OAuth
-        nock(baseURL.replace('/v2/', ''))
-          .post('/oauth2/token')
-          .reply(200, { access_token: 'test-token', token_type: 'Bearer', expires_in: 7200 });
-
-        // Active: 3 conversations, 2 before cutoff
-        nock(baseURL)
-          .get('/conversations')
-          .query((q: any) => q.status === 'active')
-          .reply(200, {
-            _embedded: {
-              conversations: [
-                { id: 1, status: 'active', createdAt: '2023-01-05T00:00:00Z', customer: { id: 1 }, subject: 'A1' },
-                { id: 2, status: 'active', createdAt: '2023-01-10T00:00:00Z', customer: { id: 1 }, subject: 'A2' },
-                { id: 3, status: 'active', createdAt: '2023-02-01T00:00:00Z', customer: { id: 1 }, subject: 'A3' },
-              ]
-            },
-            page: { size: 50, totalElements: 80, totalPages: 2, number: 1 }
-          });
-
-        // Pending: 2 conversations, 1 before cutoff
-        nock(baseURL)
-          .get('/conversations')
-          .query((q: any) => q.status === 'pending')
-          .reply(200, {
-            _embedded: {
-              conversations: [
-                { id: 4, status: 'pending', createdAt: '2023-01-08T00:00:00Z', customer: { id: 2 }, subject: 'P1' },
-                { id: 5, status: 'pending', createdAt: '2023-02-15T00:00:00Z', customer: { id: 2 }, subject: 'P2' },
-              ]
-            },
-            page: { size: 50, totalElements: 40, totalPages: 1, number: 1 }
-          });
-
-        // Closed: 1 conversation, 1 before cutoff
-        nock(baseURL)
-          .get('/conversations')
-          .query((q: any) => q.status === 'closed')
-          .reply(200, {
-            _embedded: {
-              conversations: [
-                { id: 6, status: 'closed', createdAt: '2023-01-03T00:00:00Z', customer: { id: 3 }, subject: 'C1' },
-              ]
-            },
-            page: { size: 50, totalElements: 30, totalPages: 1, number: 1 }
-          });
-
-        const freshToolHandler = new ToolHandler();
-
-        const request: CallToolRequest = {
-          method: 'tools/call',
-          params: {
-            name: 'searchConversations',
-            arguments: {
-              tag: 'multi-status-filter-test',
-              createdBefore: '2023-01-15T00:00:00Z'
-            }
-          }
-        };
-
-        const result = await freshToolHandler.callTool(request);
-        const textContent = result.content[0] as { type: 'text'; text: string };
-        const response = JSON.parse(textContent.text);
-
-        // 6 total conversations, 4 before cutoff (ids 1,2,4,6)
-        expect(response.results).toHaveLength(4);
-        expect(response.results.map((r: any) => r.id).sort()).toEqual([1, 2, 4, 6]);
-
-        // Pagination should show filtered count AND pre-filter totals
-        expect(response.pagination.totalResults).toBe(4);
-        expect(response.pagination.totalAvailable).toBe(150); // 80+40+30
-        expect(response.pagination.totalByStatus).toEqual({ active: 80, pending: 40, closed: 30 });
-
-        // Note should mention both filtering and merged status info
-        expect(response.pagination.note).toContain('createdBefore');
-
-        // clientSideFiltering should report the filter was applied
-        expect(response.searchInfo.clientSideFiltering).toBeDefined();
-      }, 30000);
-    });
-
-    describe('searchConversations absorbed filters (NAS-1298 consolidation)', () => {
-      it('should compile contentTerms into a body query=()', async () => {
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'active' && params.query === 'body:"refund"')
-          .reply(200, {
-            _embedded: { conversations: [{ id: 1, status: 'active', createdAt: '2023-01-01T00:00:00Z', customer: { id: 1 } }] },
-            page: { size: 50, totalElements: 1, totalPages: 1, number: 1 },
-          });
-
-        const result = await toolHandler.callTool({
-          method: 'tools/call',
-          params: {
-            name: 'searchConversations',
-            arguments: { contentTerms: ['refund'], status: 'active' },
-          },
-        });
-        const response = JSON.parse((result.content[0] as { type: 'text'; text: string }).text);
-        expect(response.results).toHaveLength(1);
-      });
-
-      it('should compile customerIds into a customerIds query=()', async () => {
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'active' && typeof params.query === 'string' && params.query.includes('customerIds:123'))
-          .reply(200, {
-            _embedded: { conversations: [{ id: 1, status: 'active', createdAt: '2023-01-01T00:00:00Z', customer: { id: 123 } }] },
-            page: { size: 50, totalElements: 1, totalPages: 1, number: 1 },
-          });
-
-        const result = await toolHandler.callTool({
-          method: 'tools/call',
-          params: {
-            name: 'searchConversations',
-            arguments: { customerIds: [123], status: 'active' },
-          },
-        });
-        const response = JSON.parse((result.content[0] as { type: 'text'; text: string }).text);
-        expect(response.results).toHaveLength(1);
-      });
-
-      it('should fan out assignedTo across default statuses and sort by nested customer email', async () => {
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'active' && Number(params.assigned_to) === 123 && params.sortField === 'customerEmail' && params.sortOrder === 'asc')
-          .reply(200, {
-            _embedded: { conversations: [{ id: 30, status: 'active', createdAt: '2023-01-01T00:00:00Z', customer: { id: 301, email: 'alpha@example.com' } }] },
-            page: { size: 50, totalElements: 1, totalPages: 1, number: 1 },
-          });
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'pending' && Number(params.assigned_to) === 123 && params.sortField === 'customerEmail' && params.sortOrder === 'asc')
-          .reply(200, {
-            _embedded: { conversations: [{ id: 10, status: 'pending', createdAt: '2023-01-02T00:00:00Z', customer: { id: 101, email: 'zeta@example.com' } }] },
-            page: { size: 50, totalElements: 1, totalPages: 1, number: 1 },
-          });
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'closed' && Number(params.assigned_to) === 123 && params.sortField === 'customerEmail' && params.sortOrder === 'asc')
-          .reply(200, {
-            _embedded: { conversations: [{ id: 20, status: 'closed', createdAt: '2023-01-03T00:00:00Z', customer: { id: 201, email: 'beta@example.com' } }] },
-            page: { size: 50, totalElements: 1, totalPages: 1, number: 1 },
-          });
-
-        const result = await toolHandler.callTool({
-          method: 'tools/call',
-          params: {
-            name: 'searchConversations',
-            arguments: { assignedTo: 123, sort: 'customerEmail', order: 'asc' },
-          },
-        });
-        const response = JSON.parse((result.content[0] as { type: 'text'; text: string }).text);
-        expect(response.searchInfo.statusesSearched).toEqual(['active', 'pending', 'closed']);
-        expect(response.results.map((c: { customer: { email: string } }) => c.customer.email)).toEqual([
-          'alpha@example.com',
-          'beta@example.com',
-          'zeta@example.com',
-        ]);
-      });
-
-      it('should distinguish filtered count from API total when createdBefore filters multi-status results', async () => {
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => typeof params.query === 'string' && params.query.includes('customerIds:7'))
-          .times(3)
-          .reply(200, {
-            _embedded: {
-              conversations: [
-                { id: 1, status: 'active', createdAt: '2023-01-01T00:00:00Z', customer: { id: 7 } },
-                { id: 2, status: 'active', createdAt: '2023-01-20T00:00:00Z', customer: { id: 7 } },
-              ],
-            },
-            page: { size: 50, totalElements: 50, totalPages: 1, number: 1 },
-          });
-
-        const result = await toolHandler.callTool({
-          method: 'tools/call',
-          params: {
-            name: 'searchConversations',
-            arguments: { customerIds: [7], createdBefore: '2023-01-10T00:00:00Z' },
-          },
-        });
-        const response = JSON.parse((result.content[0] as { type: 'text'; text: string }).text);
-        // id 1 is before the cutoff, id 2 is after (deduped across the 3 status calls)
-        expect(response.results).toHaveLength(1);
-        expect(response.pagination.totalResults).toBe(1);
-        expect(response.searchInfo.clientSideFiltering).toBeDefined();
-      });
-    });
-
-    describe('invalid date validation', () => {
-      it('should throw for invalid createdBefore in searchConversations', async () => {
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'active')
-          .reply(200, {
-            _embedded: { conversations: [{ id: 1, createdAt: '2023-01-01T00:00:00Z', customer: { id: 1 } }] },
-            page: { size: 50, totalElements: 1, totalPages: 1, number: 1 }
-          });
-
-        const request: CallToolRequest = {
-          method: 'tools/call',
-          params: {
-            name: 'searchConversations',
-            arguments: { status: 'active', createdBefore: 'not-a-date' }
-          }
-        };
-
-        const result = await toolHandler.callTool(request);
-        const textContent = result.content[0] as { type: 'text'; text: string };
-        const response = JSON.parse(textContent.text);
-        expect(response.error.message).toContain('Invalid createdBefore date format');
-      });
-
-    });
-
-    describe('searchConversations single-status + createdBefore', () => {
-      it('should show both filtered count and API total for single-status search', async () => {
-        const freshToolHandler = new ToolHandler();
-
-        nock.cleanAll();
-        nock(baseURL)
-          .persist()
-          .post('/oauth2/token')
-          .reply(200, { access_token: 'mock-access-token', token_type: 'Bearer', expires_in: 3600 });
-
-        const mockResponse = {
-          _embedded: {
-            conversations: [
-              { id: 1, subject: 'Old', status: 'active', createdAt: '2023-01-01T00:00:00Z', customer: { id: 1 } },
-              { id: 2, subject: 'Mid', status: 'active', createdAt: '2023-01-15T00:00:00Z', customer: { id: 1 } },
-              { id: 3, subject: 'New', status: 'active', createdAt: '2023-02-01T00:00:00Z', customer: { id: 1 } },
-            ]
-          },
-          page: { size: 50, totalElements: 300, totalPages: 6, number: 1 }
-        };
-
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === 'active' && typeof params.query === 'string' && params.query.includes('single-status-test'))
-          .reply(200, mockResponse);
-
-        const request: CallToolRequest = {
-          method: 'tools/call',
-          params: {
-            name: 'searchConversations',
-            arguments: {
-              status: 'active',
-              query: 'single-status-test',
-              createdBefore: '2023-01-20T00:00:00Z'
-            }
-          }
-        };
-
-        const result = await freshToolHandler.callTool(request);
-        const textContent = result.content[0] as { type: 'text'; text: string };
-        const response = JSON.parse(textContent.text);
-
-        // Should filter to 2 conversations (before Jan 20)
-        expect(response.results).toHaveLength(2);
-        expect(response.pagination.totalResults).toBe(2);
-        expect(response.pagination.totalAvailable).toBe(300);
-        expect(response.pagination.note).toContain('filtered count (2)');
-        expect(response.pagination.note).toContain('pre-filter API total (300)');
-      });
-    });
-
   });
 });

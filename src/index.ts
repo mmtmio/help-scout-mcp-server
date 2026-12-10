@@ -135,7 +135,7 @@ Three tools cover every read capability:
 | Complex filters (email domain, customer IDs) | searchConversations (emailDomain/customerIds) |
 | Lookup by ticket number (#12345) | searchConversations (conversationNumber) |
 | Browse customers by name or query | listCustomers |
-| Browse customers with v3 cursor/email/createdSince filters | listCustomers (useV3 or cursor) |
+| Browse customers by email or created date | listCustomers (email/createdSince) |
 | Find a customer by email | searchCustomersByEmail |
 | Get a full customer profile | getCustomer |
 | Get customer contact channels (emails, phones, chats, social profiles, websites, address) | getCustomerContacts |

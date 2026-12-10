@@ -19,23 +19,22 @@ v2.1.0 adds an optional fourth tool, `write_help_scout`, advertised only when th
 |-----------|------|----------|---------|-------------|
 | `contentTerms` | string[] | no | - | Match terms in message body (OR combined) |
 | `subjectTerms` | string[] | no | - | Match terms in subject (OR combined) |
-| `email` | string | no | - | Conversations involving this email (to/cc/bcc or customer) |
-| `emailDomain` | string | no | - | Conversations involving any email at this domain |
-| `customerIds` | number[] | no | - | Conversations belonging to these customer IDs |
+| `email` | string | no | - | Conversations by the customer's email address (not to/cc/bcc) |
+| `emailDomain` | string | no | - | Conversations by a customer email domain |
+| `customerIds` | number[] | no | - | Conversations belonging to these customer IDs (up to 20) |
 | `hasAttachments` | boolean | no | - | Only conversations with attachments |
 | `conversationNumber` | number | no | - | Direct ticket # lookup |
 | `assignedTo` | number | no | - | Assignee user ID (-1 for unassigned) |
 | `inboxId` | string | no | - | Inbox ID from server instructions |
-| `folderId` | number | no | - | Filter by folder ID |
 | `tag` | string | no | - | Tag name (comma-separated for multiple) |
 | `status` | string | no | * | active, pending, closed, open, spam, all |
 | `createdAfter` | string | no | - | ISO8601 date |
 | `createdBefore` | string | no | - | ISO8601 date |
 | `modifiedSince` | string | no | - | ISO8601 date |
-| `sort` | string | no | "createdAt" | createdAt, modifiedAt, number, waitingSince, customerName, customerEmail, mailboxid, status, subject, score |
+| `sort` | string | no | "createdAt" | createdAt, modifiedAt, number, waitingSince |
 | `order` | string | no | "desc" | asc, desc |
-| `limit` | number | no | 50 | Max results (1-200) |
-| `page` | number | no | 1 | Page number |
+| `limit` | number | no | 50 | Results to fetch (1-200); whole pages, so up to one page more can come back |
+| `cursor` | string | no | - | `nextCursor` from a previous response, with the same filters and sort |
 | `query` | string | no | - | Raw HelpScout query syntax (power users); convenience filters compile into this |
 | `fields` | array | no | - | Specific fields to return (partial response) |
 
@@ -194,23 +193,18 @@ read_help_scout({ name: "getInbox", arguments: { inboxId: "359402", include: ["f
 
 ## 8. listCustomers
 
-**Purpose:** Browse and search customers by name, query syntax, or dates. Defaults to v2 page-based pagination; set `useV3` (or pass a `cursor`) for the v3 API with cursor pagination, which also enables the `email` and `createdSince` filters.
+**Purpose:** Browse and search customers by whole name, email, query syntax, or dates, newest first. Uses the v3 API with cursor pagination.
 
 **Parameters:**
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `firstName` | string | no | - | Filter by first name |
-| `lastName` | string | no | - | Filter by last name |
-| `query` | string | no | - | Advanced query syntax |
-| `mailbox` | number | no | - | Filter by inbox ID (v2 path only) |
+| `firstName` | string | no | - | Whole first name, case-insensitive |
+| `lastName` | string | no | - | Whole last name, case-insensitive |
+| `query` | string | no | - | v3 Search Customers query syntax |
 | `modifiedSince` | string | no | - | ISO 8601 date |
-| `sortField` | enum | no | createdAt | createdAt, firstName, lastName, modifiedAt (v2 path only) |
-| `sortOrder` | enum | no | desc | asc, desc (v2 path only) |
-| `page` | number | no | 1 | Page number (v2 path, 50 per page) |
-| `useV3` | boolean | no | false | Route to the v3 endpoint (cursor pagination) |
-| `cursor` | string | no | - | v3 pagination cursor; supplying it forces the v3 path |
-| `email` | string | no | - | Filter by email (v3 path only) |
-| `createdSince` | string | no | - | ISO 8601 date (v3 path only) |
+| `cursor` | string | no | - | `nextCursor` from a previous response, with the same filters |
+| `email` | string | no | - | Whole email address |
+| `createdSince` | string | no | - | ISO 8601 date |
 
 **Example:**
 ```javascript

@@ -173,18 +173,13 @@ read_help_scout({ name: "listTags", arguments: {} })
 
 **User:** "Show tickets in the 'Needs Follow-up' folder"
 
-**Approach:**
-```javascript
-// Step 1: Get folder IDs for the inbox
-read_help_scout({
-  name: "getInbox",
-  arguments: { inboxId: "359402", include: ["folders"] }
-})
+**Approach:** Help Scout's v3 API cannot filter conversations by folder, so `searchConversations` rejects `folderId`. Say so, and offer the nearest filters instead: the folder's status, tag or assignee.
 
-// Step 2: Filter by folder
+```javascript
+// e.g. a folder that holds pending tickets assigned to one user
 read_help_scout({
   name: "searchConversations",
-  arguments: { folderId: 67890, sort: "modifiedAt", order: "desc" }
+  arguments: { status: "pending", assignedTo: 12345, sort: "modifiedAt", order: "desc" }
 })
 ```
 
@@ -249,7 +244,7 @@ read_help_scout({ name: "getCustomerContacts", arguments: { customerId: "12345" 
 
 **When to use `searchCustomersByEmail` vs `listCustomers`:**
 - `searchCustomersByEmail`: exact email match
-- `listCustomers`: name search and query syntax; pass `useV3` (or a `cursor`) for cursor pagination plus `email`/`createdSince` filters
+- `listCustomers`: whole-name, `email` and `createdSince` filters or query syntax, with cursor pagination
 
 **When NOT to use conversation search for customer lookup:**
 - `searchConversations({ email: "..." })` finds conversations, not the customer directory record.

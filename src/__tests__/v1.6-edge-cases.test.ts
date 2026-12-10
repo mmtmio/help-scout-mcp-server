@@ -1,6 +1,6 @@
 /**
  * v1.6.0 Edge Case Tests
- * Tests specifically targeting inbox auto-discovery and multi-status search
+ * Tests specifically targeting inbox auto-discovery and default-status search
  */
 
 import { jest } from '@jest/globals';
@@ -150,8 +150,9 @@ describe('v1.6.0 Edge Cases', () => {
     });
   });
 
-  describe('Multi-Status Search', () => {
+  describe('Default Status Search', () => {
     let toolHandler: any;
+    const apiRoot = 'https://api.helpscout.net';
 
     beforeEach(async () => {
       mockOAuthToken();
@@ -174,109 +175,20 @@ describe('v1.6.0 Edge Cases', () => {
       toolHandler = toolsModule.toolHandler;
     });
 
-    it('should handle partial failures in multi-status search', async () => {
+    it('should search active, pending and closed in one v3 List call', async () => {
       mockOAuthToken();
 
-      // Active succeeds
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'active')
+      const scope = nock(apiRoot)
+        .get('/v3/conversations')
+        .query({ status: 'active,pending,closed', sortField: 'createdAt', sortOrder: 'desc' })
         .reply(200, {
           _embedded: {
-            conversations: [{ id: 1, subject: 'Active conv', createdAt: '2024-01-01T00:00:00Z', status: 'active' }]
+            conversations: [
+              { id: 2, subject: 'Pending conv', createdAt: '2024-01-15T00:00:00Z', status: 'pending' },
+              { id: 1, subject: 'Active conv', createdAt: '2024-01-01T00:00:00Z', status: 'active' }
+            ]
           },
-          page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
-        });
-
-      // Pending fails
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'pending')
-        .reply(500, { error: 'Server Error' });
-
-      // Closed fails
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'closed')
-        .reply(503, { error: 'Service Unavailable' });
-
-      const result = await toolHandler.callTool({
-        method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: {}  // No status = multi-status search
-        }
-      });
-
-      const response = JSON.parse((result.content[0] as any).text);
-
-      // Should still return results from successful status
-      if (!response.error) {
-        expect(response.results).toBeDefined();
-        expect(response.searchInfo.statusesSearched).toContain('active');
-      }
-    });
-
-    it('should handle all statuses failing', async () => {
-      mockOAuthToken();
-
-      // All three fail
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'active')
-        .reply(500, { error: 'Error' });
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'pending')
-        .reply(500, { error: 'Error' });
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'closed')
-        .reply(500, { error: 'Error' });
-
-      const result = await toolHandler.callTool({
-        method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: {}
-        }
-      });
-
-      // Should handle gracefully (either error or empty results)
-      expect(result).toBeDefined();
-      expect(result.content).toBeDefined();
-    });
-
-    it('should deduplicate conversations across statuses', async () => {
-      mockOAuthToken();
-
-      // Same conversation appears in multiple status results (edge case)
-      const duplicateConv = { id: 999, subject: 'Duplicate', createdAt: '2024-01-01T00:00:00Z', status: 'active' };
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'active')
-        .reply(200, {
-          _embedded: { conversations: [duplicateConv, { id: 1, subject: 'Unique 1', createdAt: '2024-01-02T00:00:00Z', status: 'active' }] },
-          page: { size: 2, totalElements: 2, totalPages: 1, number: 1 }
-        });
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'pending')
-        .reply(200, {
-          _embedded: { conversations: [{ ...duplicateConv, status: 'pending' }] },  // Same ID, different status
-          page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
-        });
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'closed')
-        .reply(200, {
-          _embedded: { conversations: [] },
-          page: { size: 0, totalElements: 0, totalPages: 1, number: 1 }
+          _links: {}
         });
 
       const result = await toolHandler.callTool({
@@ -289,98 +201,19 @@ describe('v1.6.0 Edge Cases', () => {
 
       const response = JSON.parse((result.content[0] as any).text);
 
-      if (!response.error) {
-        // Should have deduplicated - only 2 unique conversations
-        const ids = response.results.map((r: any) => r.id);
-        const uniqueIds = [...new Set(ids)];
-        expect(ids.length).toBe(uniqueIds.length);
-      }
+      expect(scope.isDone()).toBe(true);
+      expect(response.results.map((r: any) => r.id)).toEqual([2, 1]);
+      expect(response.searchInfo.endpoint).toBe('v3 List Conversations');
+      expect(response.searchInfo.statusesSearched).toEqual(['active', 'pending', 'closed']);
     });
 
-    it('should respect limit after merging multi-status results', async () => {
+    it('should return an error result when v3 List Conversations fails', async () => {
       mockOAuthToken();
 
-      // Each status returns 30 results, but limit is 50
-      const makeConvs = (prefix: string, count: number, status: string) =>
-        Array.from({ length: count }, (_, i) => ({
-          id: parseInt(prefix) * 1000 + i,
-          subject: `${status} conv ${i}`,
-          createdAt: new Date(2024, 0, i + 1).toISOString(),
-          status
-        }));
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'active')
-        .reply(200, {
-          _embedded: { conversations: makeConvs('1', 30, 'active') },
-          page: { size: 30, totalElements: 30, totalPages: 1, number: 1 }
-        });
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'pending')
-        .reply(200, {
-          _embedded: { conversations: makeConvs('2', 30, 'pending') },
-          page: { size: 30, totalElements: 30, totalPages: 1, number: 1 }
-        });
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'closed')
-        .reply(200, {
-          _embedded: { conversations: makeConvs('3', 30, 'closed') },
-          page: { size: 30, totalElements: 30, totalPages: 1, number: 1 }
-        });
-
-      const result = await toolHandler.callTool({
-        method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: { limit: 50 }
-        }
-      });
-
-      const response = JSON.parse((result.content[0] as any).text);
-
-      if (!response.error) {
-        // Should be limited to 50, not 90
-        expect(response.results.length).toBeLessThanOrEqual(50);
-      }
-    });
-
-    it('should sort merged results by createdAt descending', async () => {
-      mockOAuthToken();
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'active')
-        .reply(200, {
-          _embedded: { conversations: [
-            { id: 1, subject: 'Old active', createdAt: '2024-01-01T00:00:00Z', status: 'active' }
-          ]},
-          page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
-        });
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'pending')
-        .reply(200, {
-          _embedded: { conversations: [
-            { id: 2, subject: 'Newest pending', createdAt: '2024-01-15T00:00:00Z', status: 'pending' }
-          ]},
-          page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
-        });
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'closed')
-        .reply(200, {
-          _embedded: { conversations: [
-            { id: 3, subject: 'Middle closed', createdAt: '2024-01-10T00:00:00Z', status: 'closed' }
-          ]},
-          page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
-        });
+      const scope = nock(apiRoot)
+        .get('/v3/conversations')
+        .query(true)
+        .reply(400, { message: 'Bad Request' });
 
       const result = await toolHandler.callTool({
         method: 'tools/call',
@@ -390,42 +223,33 @@ describe('v1.6.0 Edge Cases', () => {
         }
       });
 
-      const response = JSON.parse((result.content[0] as any).text);
-
-      if (!response.error && response.results.length === 3) {
-        // Should be sorted newest first
-        expect(response.results[0].id).toBe(2);  // Jan 15
-        expect(response.results[1].id).toBe(3);  // Jan 10
-        expect(response.results[2].id).toBe(1);  // Jan 1
-      }
+      expect(scope.isDone()).toBe(true);
+      expect(result.isError).toBe(true);
     });
 
-    it('should use single API call when status is explicitly specified', async () => {
+    it('should send an explicit status as-is', async () => {
       mockOAuthToken();
 
-      // Only mock active status - if it tries to call others, test will fail
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'active')
+      const scope = nock(apiRoot)
+        .get('/v3/conversations')
+        .query({ status: 'active', sortField: 'createdAt', sortOrder: 'desc' })
         .reply(200, {
           _embedded: { conversations: [{ id: 1, subject: 'Active only', createdAt: '2024-01-01T00:00:00Z', status: 'active' }] },
-          page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
+          _links: {}
         });
 
       const result = await toolHandler.callTool({
         method: 'tools/call',
         params: {
           name: 'searchConversations',
-          arguments: { status: 'active' }  // Explicit status
+          arguments: { status: 'active' }
         }
       });
 
       const response = JSON.parse((result.content[0] as any).text);
 
-      if (!response.error) {
-        // Should only have searched active
-        expect(response.searchInfo.statusesSearched).toEqual(['active']);
-      }
+      expect(scope.isDone()).toBe(true);
+      expect(response.searchInfo.statusesSearched).toEqual(['active']);
     });
   });
 
@@ -550,18 +374,13 @@ describe('v1.6.0 Edge Cases', () => {
       toolHandler = toolsModule.toolHandler;
     });
 
-    it('should include statusesSearched array in multi-status response', async () => {
+    it('should include the default statuses in statusesSearched', async () => {
       mockOAuthToken();
 
-      ['active', 'pending', 'closed'].forEach(status => {
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === status)
-          .reply(200, {
-            _embedded: { conversations: [] },
-            page: { size: 0, totalElements: 0, totalPages: 1, number: 1 }
-          });
-      });
+      const scope = nock('https://api.helpscout.net')
+        .get('/v3/conversations')
+        .query({ status: 'active,pending,closed', sortField: 'createdAt', sortOrder: 'desc' })
+        .reply(200, { _embedded: { conversations: [] }, _links: {} });
 
       const result = await toolHandler.callTool({
         method: 'tools/call',
@@ -573,22 +392,19 @@ describe('v1.6.0 Edge Cases', () => {
 
       const response = JSON.parse((result.content[0] as any).text);
 
-      if (!response.error) {
-        expect(response.searchInfo).toBeDefined();
-        expect(Array.isArray(response.searchInfo.statusesSearched)).toBe(true);
-      }
+      expect(scope.isDone()).toBe(true);
+      expect(response.searchInfo.statusesSearched).toEqual(['active', 'pending', 'closed']);
+      expect(response.pagination).toEqual({ type: 'cursor', hasNext: false });
+      expect(response.returnedCount).toBe(0);
     });
 
     it('should include single status in statusesSearched when explicit', async () => {
       mockOAuthToken();
 
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'closed')
-        .reply(200, {
-          _embedded: { conversations: [] },
-          page: { size: 0, totalElements: 0, totalPages: 1, number: 1 }
-        });
+      const scope = nock('https://api.helpscout.net')
+        .get('/v3/conversations')
+        .query({ status: 'closed', sortField: 'createdAt', sortOrder: 'desc' })
+        .reply(200, { _embedded: { conversations: [] }, _links: {} });
 
       const result = await toolHandler.callTool({
         method: 'tools/call',
@@ -600,9 +416,8 @@ describe('v1.6.0 Edge Cases', () => {
 
       const response = JSON.parse((result.content[0] as any).text);
 
-      if (!response.error) {
-        expect(response.searchInfo.statusesSearched).toEqual(['closed']);
-      }
+      expect(scope.isDone()).toBe(true);
+      expect(response.searchInfo.statusesSearched).toEqual(['closed']);
     });
   });
 });
