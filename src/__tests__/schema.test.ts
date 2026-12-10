@@ -57,7 +57,7 @@ describe('Schema Validation', () => {
       expect(parsed.query).toBe('(body:"test")');
       expect(parsed.status).toBeUndefined();
       expect(parsed.limit).toBe(50);
-      expect(parsed.page).toBe(1);
+      expect(parsed.cursor).toBeUndefined();
     });
 
     it('should validate status enum', () => {
@@ -88,21 +88,43 @@ describe('Schema Validation', () => {
 
   describe('v2 page-based pagination schemas', () => {
     it('should accept numeric page inputs for v2 paginated tools', () => {
-      expect(SearchConversationsInputSchema.parse({ page: 3 }).page).toBe(3);
       expect(GetThreadsInputSchema.parse({ conversationId: '123', page: 4 }).page).toBe(4);
-      expect(SearchConversationsInputSchema.parse({ tag: 'billing', page: 5 }).page).toBe(5);
-      expect(SearchConversationsInputSchema.parse({ assignedTo: -1, page: 6 }).page).toBe(6);
     });
 
     it('should reject fractional page inputs for v2 paginated tools', () => {
-      const cases = [
-        () => SearchConversationsInputSchema.parse({ page: 1.5 }),
-        () => GetThreadsInputSchema.parse({ conversationId: '123', page: 1.5 }),
-        () => SearchConversationsInputSchema.parse({ tag: 'billing', page: 1.5 }),
-        () => SearchConversationsInputSchema.parse({ assignedTo: -1, page: 1.5 }),
-      ];
+      expect(() => GetThreadsInputSchema.parse({ conversationId: '123', page: 1.5 })).toThrow();
+    });
+  });
 
-      cases.forEach(parse => expect(parse).toThrow());
+  describe('v3 cursor schemas', () => {
+    it('should drop page and keep cursor for searchConversations and listCustomers', () => {
+      const conversations = SearchConversationsInputSchema.parse({ page: 3, cursor: 'abc' });
+      const customers = ListCustomersInputSchema.parse({ page: 2, mailbox: 123, cursor: 'def' });
+
+      expect('page' in conversations).toBe(false);
+      expect(conversations.cursor).toBe('abc');
+      expect('page' in customers).toBe(false);
+      expect('mailbox' in customers).toBe(false);
+      expect(customers.cursor).toBe('def');
+      expect(() => SearchConversationsInputSchema.parse({ cursor: '   ' })).toThrow('Cursor cannot be empty');
+      expect(() => ListCustomersInputSchema.parse({ cursor: '   ' })).toThrow('Cursor cannot be empty');
+    });
+
+    it('should accept only the v3 conversation sort fields', () => {
+      ['createdAt', 'modifiedAt', 'number', 'waitingSince'].forEach(sort => {
+        expect(SearchConversationsInputSchema.parse({ sort }).sort).toBe(sort);
+      });
+      ['customerEmail', 'customerName', 'mailboxid', 'status', 'subject'].forEach(sort => {
+        expect(() => SearchConversationsInputSchema.parse({ sort })).toThrow();
+      });
+    });
+
+    it('should cap customerIds at 20 and still accept folderId so the handler can reject it', () => {
+      const ids = Array.from({ length: 20 }, (_, index) => index + 1);
+
+      expect(SearchConversationsInputSchema.parse({ customerIds: ids }).customerIds).toHaveLength(20);
+      expect(() => SearchConversationsInputSchema.parse({ customerIds: [...ids, 21] })).toThrow();
+      expect(SearchConversationsInputSchema.parse({ folderId: 7 }).folderId).toBe(7);
     });
   });
 
@@ -111,8 +133,6 @@ describe('Schema Validation', () => {
       const cases = [
         () => GetThreadsInputSchema.parse({ conversationId: '123', limit: 1.5 }),
         () => SearchConversationsInputSchema.parse({ assignedTo: -1, limit: 1.5 }),
-        () => ListCustomersInputSchema.parse({ page: 1.5 }),
-        () => ListCustomersInputSchema.parse({ mailbox: 123.5 }),
         () => ListOrganizationsInputSchema.parse({ page: 1.5 }),
         () => GetOrganizationMembersInputSchema.parse({ organizationId: '123', page: 1.5 }),
         () => GetOrganizationConversationsInputSchema.parse({ organizationId: '123', page: 1.5 }),

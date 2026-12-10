@@ -80,26 +80,30 @@ export class ResourceHandler {
 
   private async getConversationsResource(uri: string, params: Record<string, string>): Promise<TextResourceContents> {
     try {
-      const queryParams: Record<string, unknown> = {
-        page: parseResourceIntegerParam(params, 'page', 1, 1, 10000),
-        size: parseResourceIntegerParam(params, 'size', 50, 1, 50),
-      };
-
-      if (params.mailbox) queryParams.mailbox = params.mailbox;
+      // v3 List Conversations: cursor pagination, and blank or unknown parameters return 400.
+      const queryParams: Record<string, unknown> = {};
+      const inboxId = params.inboxId || params.mailbox;
+      if (inboxId) queryParams.inboxId = inboxId;
       if (params.status) queryParams.status = params.status;
       if (params.tag) queryParams.tag = params.tag;
       if (params.modifiedSince) queryParams.modifiedSince = params.modifiedSince;
+      if (params.cursor) queryParams.cursor = params.cursor;
 
-      const response = await getClient().get<PaginatedResponse<Conversation>>('/conversations', queryParams);
+      const v3Url = new URL('conversations', config.helpscout.baseUrl.replace(/\/v2\/?$/, '/v3/')).toString();
+      const response = await getClient().get<{
+        _embedded?: { conversations?: Conversation[] };
+        _links?: { next?: { href: string } };
+      }>(v3Url, queryParams);
 
       const conversations = response._embedded?.conversations || [];
+      const nextHref = response._links?.next?.href;
 
       return {
         uri,
         mimeType: 'application/json',
         text: JSON.stringify({
           conversations,
-          pagination: response.page,
+          nextCursor: nextHref ? new URL(nextHref).searchParams.get('cursor') ?? undefined : undefined,
           links: response._links,
         }, null, 2),
       };
@@ -177,7 +181,7 @@ export class ResourceHandler {
       {
         uri: 'helpscout://conversations',
         name: 'Help Scout Conversations',
-        description: 'Conversations matching filters (use query parameters to filter)',
+        description: 'Conversations matching filters (query parameters inboxId, status, tag, modifiedSince; cursor from nextCursor for the next page)',
         mimeType: 'application/json',
       },
       {

@@ -129,8 +129,8 @@ read_help_scout({ name: "comprehensiveConversationSearch", arguments: { ... } })
 
 **Migration map (old → new):**
 - `searchInboxes` → `listAllInboxes` (optionally `nameContains`), or just read the server instructions
-- `advancedConversationSearch` / `structuredConversationFilter` (and the comprehensive search above) → `searchConversations` with convenience filters (`contentTerms`, `subjectTerms`, `email`, `emailDomain`, `customerIds`, `hasAttachments`, `inboxId`, `folderId`, `tag`, `status`, `createdAfter`/`createdBefore`, `conversationNumber`, `assignedTo`)
-- `listCustomersV3` → `listCustomers` with `useV3` or a `cursor`
+- `advancedConversationSearch` / `structuredConversationFilter` (and the comprehensive search above) → `searchConversations` with convenience filters (`contentTerms`, `subjectTerms`, `email`, `emailDomain`, `customerIds`, `hasAttachments`, `inboxId`, `tag`, `status`, `createdAfter`/`createdBefore`, `conversationNumber`, `assignedTo`)
+- `listCustomersV3` → `listCustomers` (always v3)
 - `getCustomerAddress` and other contact sub-resources → `getCustomerContacts`
 
 ---

@@ -87,13 +87,13 @@ export const SearchConversationsInputSchema = z.object({
   // Content/metadata convenience filters (compiled into the `query=()` syntax):
   contentTerms: z.array(z.string()).optional().describe('Match these terms in the message body (body:"term")'),
   subjectTerms: z.array(z.string()).optional().describe('Match these terms in the subject (subject:"term")'),
-  email: z.string().optional().describe('Match conversations involving this email (to/cc/bcc or customer)'),
-  emailDomain: z.string().optional().describe('Match conversations involving any email at this domain'),
-  customerIds: z.array(z.number().int().min(0)).max(100).optional().describe('Conversations belonging to these customer IDs (customer -> conversations bridge)'),
+  email: z.string().optional().describe("Match conversations by the customer's email address (not to/cc/bcc)"),
+  emailDomain: z.string().optional().describe('Match conversations by a customer email domain'),
+  customerIds: z.array(z.number().int().min(0)).max(20).optional().describe('Conversations belonging to these customer IDs (customer -> conversations bridge)'),
   hasAttachments: z.boolean().optional().describe('Only conversations with attachments'),
   // Documented top-level structured filters:
   inboxId: z.string().optional().describe('Inbox (mailbox) ID'),
-  folderId: z.number().int().min(0).optional().describe('Folder ID'),
+  folderId: z.number().int().min(0).optional().describe('Not supported: Help Scout v3 cannot filter conversations by folder'),
   tag: z.string().optional().describe('Tag name (comma-separated for multiple)'),
   assignedTo: z.number().int().min(-1).optional().describe('Assignee user ID (-1 = unassigned)'),
   conversationNumber: z.number().int().min(1).optional().describe('Look up by conversation number'),
@@ -102,8 +102,8 @@ export const SearchConversationsInputSchema = z.object({
   createdBefore: z.string().optional(),
   modifiedSince: z.string().optional(),
   limit: z.number().int().min(1).max(200).default(50),
-  page: z.number().int().min(1).default(1),
-  sort: z.enum(['createdAt', 'modifiedAt', 'number', 'waitingSince', 'customerName', 'customerEmail', 'mailboxid', 'status', 'subject', 'score']).default('createdAt'),
+  cursor: z.string().trim().min(1, 'Cursor cannot be empty').optional().describe('Cursor from nextCursor in a previous response, with the same filters and sort'),
+  sort: z.enum(['createdAt', 'modifiedAt', 'number', 'waitingSince']).default('createdAt'),
   order: z.enum(['asc', 'desc']).default('desc'),
   fields: z.array(z.string()).optional(),
 });
@@ -606,20 +606,13 @@ export const GetCustomerInputSchema = z.object({
 });
 
 export const ListCustomersInputSchema = z.object({
-  firstName: z.string().optional(),
-  lastName: z.string().optional(),
-  query: z.string().optional().describe('Advanced query syntax, e.g. (email:"john@example.com")'),
-  mailbox: z.coerce.number().int().optional().describe('Filter by inbox ID (v2 page path only)'),
+  firstName: z.string().optional().describe('Whole first name, case-insensitive'),
+  lastName: z.string().optional().describe('Whole last name, case-insensitive'),
+  query: z.string().optional().describe('v3 Search Customers query syntax, e.g. (email:"john@example.com")'),
   modifiedSince: z.string().optional().describe('ISO 8601 date'),
-  sortField: z.enum(['createdAt', 'firstName', 'lastName', 'modifiedAt']).default('createdAt').describe('Sort field (v2 page path only)'),
-  sortOrder: z.enum(['asc', 'desc']).default('desc').describe('Sort order (v2 page path only)'),
-  page: z.number().int().min(1).default(1).describe('Page number for the default v2 page-based pagination'),
-  // v3 cursor path: providing `cursor` or setting `useV3` routes to the v3 Customers
-  // endpoint, which uses cursor pagination and exposes the email/createdSince filters.
-  useV3: z.boolean().default(false).describe('Route to the v3 Customers endpoint (cursor-based pagination). Implied when a cursor is supplied.'),
-  cursor: z.string().trim().min(1, 'Cursor cannot be empty').optional().describe('Cursor for v3 pagination (from nextCursor in a previous v3 response). Supplying this forces the v3 path.'),
-  email: z.string().optional().describe('Filter by email address. v3 path only (requires useV3 or cursor).'),
-  createdSince: z.string().optional().describe('ISO 8601 date - only customers created after this date. v3 path only (requires useV3 or cursor).'),
+  cursor: z.string().trim().min(1, 'Cursor cannot be empty').optional().describe('Cursor from nextCursor in a previous response, with the same filters'),
+  email: z.string().optional().describe('Whole email address, case-insensitive'),
+  createdSince: z.string().optional().describe('ISO 8601 date - only customers created after this date'),
 });
 
 export const SearchCustomersByEmailInputSchema = z.object({

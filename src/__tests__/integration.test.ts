@@ -4,6 +4,7 @@ import nock from 'nock';
 import '../utils/helpscout-client.js';
 import { ToolHandler } from '../tools/index.js';
 import type { CallToolRequest } from '@modelcontextprotocol/sdk/types.js';
+import { cache } from '../utils/cache.js';
 
 // Mock logger to reduce test output noise
 jest.mock('../utils/logger.js', () => ({
@@ -24,6 +25,7 @@ jest.mock('../utils/logger.js', () => ({
 describe('Complete User Workflows - Integration Tests', () => {
   let toolHandler: ToolHandler;
   const baseURL = 'https://api.helpscout.net/v2';
+  const apiRoot = 'https://api.helpscout.net';
 
   beforeEach(() => {
     // Mock environment for tests
@@ -35,7 +37,8 @@ describe('Complete User Workflows - Integration Tests', () => {
     nock.cleanAll();
     nock.restore();
     nock.activate();
-    
+    cache.clear();
+
     // Mock OAuth2 authentication endpoint
     nock(baseURL)
       .persist()
@@ -85,13 +88,13 @@ describe('Complete User Workflows - Integration Tests', () => {
         page: { size: 50, totalElements: 1 }
       };
 
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => 
-          params.mailbox === '123' && 
-          params.query === 'urgent' &&
-          params.status === 'active'
-        )
+      const searchScope = nock(apiRoot)
+        .get('/v3/conversations/search')
+        .query({
+          query: '(urgent) AND (inboxId:123) AND (status:active)',
+          sortField: 'createdAt',
+          sortOrder: 'desc'
+        })
         .reply(200, mockConversations);
 
       // Step 3: Mock thread details
@@ -156,6 +159,7 @@ describe('Complete User Workflows - Integration Tests', () => {
 
       const conversationResult = await toolHandler.callTool(conversationSearchRequest);
       const conversationResponse = JSON.parse((conversationResult.content[0] as any).text);
+      expect(searchScope.isDone()).toBe(true);
       expect(conversationResponse.results).toHaveLength(1);
       expect(conversationResponse.results[0].subject).toContain('Urgent');
       const conversationId = conversationResponse.results[0].id;
@@ -180,86 +184,48 @@ describe('Complete User Workflows - Integration Tests', () => {
     });
   });
 
-  describe('Workflow 2: Multi-Status Search → Analysis', () => {
-    it('should handle complex search across all conversation statuses', async () => {
+  describe('Workflow 2: Keyword Search Across Default Statuses → Analysis', () => {
+    it('should search active, pending and closed conversations in one v3 Search call', async () => {
       // SCENARIO: Manager wants to "analyze all billing-related conversations from the last month"
-      
-      // Mock comprehensive search across all statuses
-      const mockActiveConversations = {
-        _embedded: { conversations: [
-          { id: 1, subject: 'Billing question', status: 'active', createdAt: '2024-01-01T00:00:00Z' }
-        ]},
-        page: { size: 25, totalElements: 1 }
-      };
 
-      const mockPendingConversations = {
+      const mockConversations = {
         _embedded: { conversations: [
-          { id: 2, subject: 'Billing dispute', status: 'pending', createdAt: '2024-01-02T00:00:00Z' }
-        ]},
-        page: { size: 25, totalElements: 1 }
-      };
-
-      const mockClosedConversations = {
-        _embedded: { conversations: [
+          { id: 1, subject: 'Billing question', status: 'active', createdAt: '2024-01-01T00:00:00Z' },
+          { id: 2, subject: 'Billing dispute', status: 'pending', createdAt: '2024-01-02T00:00:00Z' },
           { id: 3, subject: 'Billing resolved', status: 'closed', createdAt: '2024-01-03T00:00:00Z' },
           { id: 4, subject: 'Payment processed', status: 'closed', createdAt: '2024-01-04T00:00:00Z' }
         ]},
-        page: { size: 25, totalElements: 2 }
+        _links: {}
       };
 
-      // Set up nock interceptors for each status
-      // Query now includes createdAt range from timeframeDays (fix for modifiedSince mismatch)
-      nock(baseURL)
-        .get('/conversations')
-        .query(params =>
-          params.status === 'active' &&
-          typeof params.query === 'string' &&
-          params.query.includes('body:"billing"') &&
-          params.query.includes('createdAt:')
-        )
-        .reply(200, mockActiveConversations);
+      // v3 Search has no default status, so the default statuses become a clause.
+      const searchScope = nock(apiRoot)
+        .get('/v3/conversations/search')
+        .query({
+          query: '(body:"billing") AND (createdAt:[2024-01-01T00:00:00Z TO *]) AND (status:(active OR pending OR closed))',
+          sortField: 'createdAt',
+          sortOrder: 'desc'
+        })
+        .reply(200, mockConversations);
 
-      nock(baseURL)
-        .get('/conversations')
-        .query(params =>
-          params.status === 'pending' &&
-          typeof params.query === 'string' &&
-          params.query.includes('body:"billing"') &&
-          params.query.includes('createdAt:')
-        )
-        .reply(200, mockPendingConversations);
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params =>
-          params.status === 'closed' &&
-          typeof params.query === 'string' &&
-          params.query.includes('body:"billing"') &&
-          params.query.includes('createdAt:')
-        )
-        .reply(200, mockClosedConversations);
-
-      // Execute a keyword search that fans out across default statuses.
-      // contentTerms compiles into body:"billing" and createdAfter adds the
-      // createdAt:[...] clause the per-status interceptors require.
-      const multiStatusSearchRequest: CallToolRequest = {
+      const keywordSearchRequest: CallToolRequest = {
         method: 'tools/call',
         params: {
           name: 'searchConversations',
           arguments: {
             contentTerms: ['billing'],
-            createdAfter: '2024-01-01T00:00:00Z'
+            createdAfter: '2024-01-01'
           }
         }
       };
 
-      const result = await toolHandler.callTool(multiStatusSearchRequest);
+      const result = await toolHandler.callTool(keywordSearchRequest);
       const response = JSON.parse((result.content[0] as any).text);
 
-      // Verify merged multi-status analysis (active + pending + closed deduped)
+      expect(searchScope.isDone()).toBe(true);
       expect(response.results).toHaveLength(4);
+      expect(response.searchInfo.endpoint).toBe('v3 Search Conversations');
       expect(response.searchInfo.statusesSearched).toEqual(['active', 'pending', 'closed']);
-      expect(response.pagination.totalByStatus).toEqual({ active: 1, pending: 1, closed: 2 });
       expect(response.results.map((c: any) => c.status).sort()).toEqual(['active', 'closed', 'closed', 'pending']);
     });
   });
@@ -281,20 +247,16 @@ describe('Complete User Workflows - Integration Tests', () => {
             }
           ]
         },
-        page: { size: 50, totalElements: 1 }
+        _links: {}
       };
 
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => {
-          // contentTerms/subjectTerms compile into the query=() syntax; tag
-          // remains a dedicated top-level param.
-          const query = params.query as string;
-          return !!(query &&
-                   query.includes('body:"refund"') &&
-                   query.includes('subject:"refund"') &&
-                   params.tag === 'vip' &&
-                   params.status === 'pending');
+      // v3 Search takes no typed filters, so tag and status are clauses too.
+      const searchScope = nock(apiRoot)
+        .get('/v3/conversations/search')
+        .query({
+          query: '(body:"refund") AND (subject:"refund") AND (createdAt:[2024-01-14T00:00:00Z TO *]) AND (tag:"vip") AND (status:pending)',
+          sortField: 'createdAt',
+          sortOrder: 'desc'
         })
         .reply(200, mockAdvancedResults);
 
@@ -315,6 +277,7 @@ describe('Complete User Workflows - Integration Tests', () => {
       const result = await toolHandler.callTool(advancedSearchRequest);
       const response = JSON.parse((result.content[0] as any).text);
 
+      expect(searchScope.isDone()).toBe(true);
       expect(response.results).toHaveLength(1);
       expect(response.results[0].subject).toContain('Refund');
       expect(response.searchInfo.statusesSearched).toEqual(['pending']);
@@ -383,12 +346,13 @@ describe('Complete User Workflows - Integration Tests', () => {
         page: { size: 50, totalElements: 2 }
       };
 
-      // searchConversations(email) fans out across active/pending/closed; serve
-      // the same matched customer payload for each status call (deduped by id).
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.query === 'email:"jane@bigcorp.com"')
-        .times(3)
+      const searchScope = nock(apiRoot)
+        .get('/v3/conversations/search')
+        .query({
+          query: '(email:"jane@bigcorp.com") AND (status:(active OR pending OR closed))',
+          sortField: 'createdAt',
+          sortOrder: 'desc'
+        })
         .reply(200, customerSearchResult);
 
       // Step 2: Get summary of latest conversation
@@ -445,7 +409,8 @@ describe('Complete User Workflows - Integration Tests', () => {
 
       const customerResult = await toolHandler.callTool(customerSearchRequest);
       const customerResponse = JSON.parse((customerResult.content[0] as any).text);
-      
+
+      expect(searchScope.isDone()).toBe(true);
       expect(customerResponse.results).toHaveLength(2);
       const latestConversation = customerResponse.results
         .sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())[0];

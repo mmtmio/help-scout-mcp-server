@@ -225,7 +225,7 @@ one place.
 ### Use \`searchConversations\` for:
 - Keyword content search: \`contentTerms\` / \`subjectTerms\` (compiled into body:/subject: query syntax)
 - Email and domain filters: \`email\` / \`emailDomain\`
-- Customer, folder, assignee, and ticket-number lookups: \`customerIds\` / \`folderId\` / \`assignedTo\` / \`conversationNumber\`
+- Customer, assignee, and ticket-number lookups: \`customerIds\` / \`assignedTo\` / \`conversationNumber\` (folders cannot be filtered)
 - Raw HelpScout query syntax via \`query\`, plus custom sorting and field selection
 - Simple listing without keywords
 

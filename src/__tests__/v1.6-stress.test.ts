@@ -1,6 +1,6 @@
 /**
  * v1.6.0 Stress Tests
- * More challenging scenarios: rate limits, concurrency, boundary conditions
+ * More challenging scenarios: API errors, boundary conditions, inbox scoping
  */
 
 import { jest } from '@jest/globals';
@@ -11,6 +11,8 @@ process.env.HELPSCOUT_APP_ID = 'test-app-id';
 process.env.HELPSCOUT_APP_SECRET = 'test-app-secret';
 
 const baseURL = 'https://api.helpscout.net/v2';
+const apiRoot = 'https://api.helpscout.net';
+const defaultListQuery = { status: 'active,pending,closed', sortField: 'createdAt', sortOrder: 'desc' };
 
 const mockOAuthToken = () => {
   nock(baseURL)
@@ -23,9 +25,27 @@ const mockOAuthToken = () => {
 };
 
 describe('v1.6.0 Stress Tests', () => {
-  beforeEach(() => {
+  let toolHandler: any;
+
+  beforeEach(async () => {
     nock.cleanAll();
     jest.clearAllMocks();
+    mockOAuthToken();
+
+    nock(baseURL)
+      .get('/mailboxes')
+      .query(true)
+      .reply(200, {
+        _embedded: { mailboxes: [{ id: 123, name: 'Test' }] },
+        page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
+      });
+
+    jest.resetModules();
+    // The tool layer no longer loads the axios client; import it so the
+    // fresh module registry registers the default behind getClient().
+    await import('../utils/helpscout-client.js');
+    const toolsModule = await import('../tools/index.js');
+    toolHandler = toolsModule.toolHandler;
   });
 
   afterAll(() => {
@@ -33,76 +53,14 @@ describe('v1.6.0 Stress Tests', () => {
     nock.restore();
   });
 
-  describe('Rate Limiting in Multi-Status Search', () => {
-    let toolHandler: any;
-
-    beforeEach(async () => {
-      mockOAuthToken();
-
-      nock(baseURL)
-        .get('/mailboxes')
-        .query(true)
-        .reply(200, {
-          _embedded: { mailboxes: [{ id: 123, name: 'Test' }] },
-          page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
-        });
-
-      jest.resetModules();
-      // The tool layer no longer loads the axios client; import it so the
-      // fresh module registry registers the default behind getClient().
-      await import('../utils/helpscout-client.js');
-      const toolsModule = await import('../tools/index.js');
-      toolHandler = toolsModule.toolHandler;
-    });
-
-    it('should handle 429 rate limit on one status', async () => {
-      mockOAuthToken();
-
-      // Active returns 429
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'active')
-        .reply(429, { error: 'Rate limited' }, { 'Retry-After': '1' });
-
-      // Pending and closed succeed
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'pending')
-        .reply(200, {
-          _embedded: { conversations: [{ id: 1, subject: 'Pending', createdAt: '2024-01-01T00:00:00Z', status: 'pending' }] },
-          page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
-        });
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'closed')
-        .reply(200, {
-          _embedded: { conversations: [{ id: 2, subject: 'Closed', createdAt: '2024-01-02T00:00:00Z', status: 'closed' }] },
-          page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
-        });
-
-      const result = await toolHandler.callTool({
-        method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: {}
-        }
-      });
-
-      // Should still return partial results
-      expect(result).toBeDefined();
-    }, 30000);
-
+  describe('API Errors', () => {
     it('should handle 401 auth error gracefully', async () => {
       mockOAuthToken();
 
-      // All return 401
-      ['active', 'pending', 'closed'].forEach(status => {
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === status)
-          .reply(401, { error: 'Unauthorized' });
-      });
+      const scope = nock(apiRoot)
+        .get('/v3/conversations')
+        .query(true)
+        .reply(401, { error: 'Unauthorized' });
 
       const result = await toolHandler.callTool({
         method: 'tools/call',
@@ -112,47 +70,26 @@ describe('v1.6.0 Stress Tests', () => {
         }
       });
 
-      expect(result).toBeDefined();
-      // Should handle auth errors without crashing
+      expect(scope.isDone()).toBe(true);
+      expect(result.isError).toBe(true);
     }, 30000);
   });
 
   describe('Boundary Conditions', () => {
-    let toolHandler: any;
-
-    beforeEach(async () => {
+    it('should stop after the first whole page once limit is reached', async () => {
       mockOAuthToken();
 
-      nock(baseURL)
-        .get('/mailboxes')
-        .query(true)
+      const scope = nock(apiRoot)
+        .get('/v3/conversations')
+        .query(defaultListQuery)
         .reply(200, {
-          _embedded: { mailboxes: [{ id: 123, name: 'Test' }] },
-          page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
+          _embedded: { conversations: [
+            { id: 1, subject: 'active', createdAt: '2024-01-03T00:00:00Z', status: 'active' },
+            { id: 2, subject: 'pending', createdAt: '2024-01-02T00:00:00Z', status: 'pending' },
+            { id: 3, subject: 'closed', createdAt: '2024-01-01T00:00:00Z', status: 'closed' }
+          ]},
+          _links: { next: { href: 'https://api.helpscout.net/v3/conversations?cursor=page-2' } }
         });
-
-      jest.resetModules();
-      // The tool layer no longer loads the axios client; import it so the
-      // fresh module registry registers the default behind getClient().
-      await import('../utils/helpscout-client.js');
-      const toolsModule = await import('../tools/index.js');
-      toolHandler = toolsModule.toolHandler;
-    });
-
-    it('should handle limit of 1', async () => {
-      mockOAuthToken();
-
-      ['active', 'pending', 'closed'].forEach(status => {
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === status)
-          .reply(200, {
-            _embedded: { conversations: [
-              { id: status === 'active' ? 1 : status === 'pending' ? 2 : 3, subject: status, createdAt: '2024-01-01T00:00:00Z', status }
-            ]},
-            page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
-          });
-      });
 
       const result = await toolHandler.callTool({
         method: 'tools/call',
@@ -164,176 +101,24 @@ describe('v1.6.0 Stress Tests', () => {
 
       const response = JSON.parse((result.content[0] as any).text);
 
-      if (!response.error) {
-        expect(response.results.length).toBe(1);
-      }
-    });
-
-    it('should handle maximum limit (100)', async () => {
-      mockOAuthToken();
-
-      ['active', 'pending', 'closed'].forEach(status => {
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === status && params.size === '100')
-          .reply(200, {
-            _embedded: { conversations: [] },
-            page: { size: 0, totalElements: 0, totalPages: 1, number: 1 }
-          });
-      });
-
-      const result = await toolHandler.callTool({
-        method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: { limit: 100 }
-        }
-      });
-
-      expect(result).toBeDefined();
+      expect(scope.isDone()).toBe(true);
+      expect(response.returnedCount).toBe(3);
+      expect(response.nextCursor).toBe('page-2');
+      expect(response.pagination.hasNext).toBe(true);
     });
 
     it('should handle conversations with null/undefined fields', async () => {
       mockOAuthToken();
 
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'active')
+      nock(apiRoot)
+        .get('/v3/conversations')
+        .query(defaultListQuery)
         .reply(200, {
           _embedded: { conversations: [
             { id: 1, subject: null, createdAt: '2024-01-01T00:00:00Z', status: 'active' },
             { id: 2, createdAt: '2024-01-02T00:00:00Z', status: 'active' },  // missing subject
           ]},
-          page: { size: 2, totalElements: 2, totalPages: 1, number: 1 }
-        });
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'pending')
-        .reply(200, { _embedded: { conversations: [] }, page: { size: 0, totalElements: 0, totalPages: 1, number: 1 } });
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'closed')
-        .reply(200, { _embedded: { conversations: [] }, page: { size: 0, totalElements: 0, totalPages: 1, number: 1 } });
-
-      const result = await toolHandler.callTool({
-        method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: {}
-        }
-      });
-
-      expect(result).toBeDefined();
-      // Should not crash on null/missing fields
-    });
-
-    it('should handle very long query strings', async () => {
-      mockOAuthToken();
-
-      const longQuery = '(body:"' + 'a'.repeat(500) + '")';
-
-      ['active', 'pending', 'closed'].forEach(_status => {
-        nock(baseURL)
-          .get('/conversations')
-          .query(true)
-          .reply(200, {
-            _embedded: { conversations: [] },
-            page: { size: 0, totalElements: 0, totalPages: 1, number: 1 }
-          });
-      });
-
-      const result = await toolHandler.callTool({
-        method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: { query: longQuery }
-        }
-      });
-
-      expect(result).toBeDefined();
-    });
-
-    it('should handle special characters in query', async () => {
-      mockOAuthToken();
-
-      const specialQuery = '(body:"test\'s "quoted" <html> & symbols")';
-
-      ['active', 'pending', 'closed'].forEach(_status => {
-        nock(baseURL)
-          .get('/conversations')
-          .query(true)
-          .reply(200, {
-            _embedded: { conversations: [] },
-            page: { size: 0, totalElements: 0, totalPages: 1, number: 1 }
-          });
-      });
-
-      const result = await toolHandler.callTool({
-        method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: { query: specialQuery }
-        }
-      });
-
-      expect(result).toBeDefined();
-    });
-  });
-
-  describe('Concurrent Multi-Status Behavior', () => {
-    let toolHandler: any;
-
-    beforeEach(async () => {
-      mockOAuthToken();
-
-      nock(baseURL)
-        .get('/mailboxes')
-        .query(true)
-        .reply(200, {
-          _embedded: { mailboxes: [{ id: 123, name: 'Test' }] },
-          page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
-        });
-
-      jest.resetModules();
-      // The tool layer no longer loads the axios client; import it so the
-      // fresh module registry registers the default behind getClient().
-      await import('../utils/helpscout-client.js');
-      const toolsModule = await import('../tools/index.js');
-      toolHandler = toolsModule.toolHandler;
-    });
-
-    it('should handle responses arriving in different order', async () => {
-      mockOAuthToken();
-
-      // Closed returns first (fastest)
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'closed')
-        .reply(200, {
-          _embedded: { conversations: [{ id: 3, subject: 'Closed (fast)', createdAt: '2024-01-01T00:00:00Z', status: 'closed' }] },
-          page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
-        });
-
-      // Pending returns second
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'pending')
-        .delay(100)
-        .reply(200, {
-          _embedded: { conversations: [{ id: 2, subject: 'Pending (medium)', createdAt: '2024-01-02T00:00:00Z', status: 'pending' }] },
-          page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
-        });
-
-      // Active returns last (slowest)
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'active')
-        .delay(200)
-        .reply(200, {
-          _embedded: { conversations: [{ id: 1, subject: 'Active (slow)', createdAt: '2024-01-03T00:00:00Z', status: 'active' }] },
-          page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
+          _links: {}
         });
 
       const result = await toolHandler.callTool({
@@ -346,59 +131,74 @@ describe('v1.6.0 Stress Tests', () => {
 
       const response = JSON.parse((result.content[0] as any).text);
 
-      if (!response.error) {
-        // Should still be sorted by date regardless of arrival order
-        expect(response.results.length).toBe(3);
-        expect(response.results[0].id).toBe(1);  // Most recent (Jan 3)
-      }
+      expect(result.isError).toBeUndefined();
+      expect(response.results.map((r: any) => r.id)).toEqual([1, 2]);
+    });
+
+    it('should reject a compiled query longer than 500 characters before calling the API', async () => {
+      mockOAuthToken();
+
+      const scope = nock(apiRoot).get('/v3/conversations/search').query(true).reply(200, { _embedded: { conversations: [] } });
+      const longQuery = '(body:"' + 'a'.repeat(500) + '")';
+
+      const result = await toolHandler.callTool({
+        method: 'tools/call',
+        params: {
+          name: 'searchConversations',
+          arguments: { query: longQuery }
+        }
+      });
+
+      expect(result.isError).toBe(true);
+      expect((result.content[0] as any).text).toContain('Help Scout allows 500');
+      expect(scope.isDone()).toBe(false);
+    });
+
+    it('should pass special characters in a raw query through unchanged', async () => {
+      mockOAuthToken();
+
+      const specialQuery = '(body:"test\'s "quoted" <html> & symbols")';
+
+      const scope = nock(apiRoot)
+        .get('/v3/conversations/search')
+        .query({
+          query: `(${specialQuery}) AND (status:(active OR pending OR closed))`,
+          sortField: 'createdAt',
+          sortOrder: 'desc'
+        })
+        .reply(200, { _embedded: { conversations: [] }, _links: {} });
+
+      const result = await toolHandler.callTool({
+        method: 'tools/call',
+        params: {
+          name: 'searchConversations',
+          arguments: { query: specialQuery }
+        }
+      });
+
+      expect(scope.isDone()).toBe(true);
+      expect(result.isError).toBeUndefined();
     });
   });
 
-  describe('createdBefore Client-Side Filtering', () => {
-    let toolHandler: any;
-
-    beforeEach(async () => {
+  describe('createdBefore', () => {
+    it('should send createdBefore as a createdAt range and not filter results client-side', async () => {
       mockOAuthToken();
 
-      nock(baseURL)
-        .get('/mailboxes')
-        .query(true)
-        .reply(200, {
-          _embedded: { mailboxes: [{ id: 123, name: 'Test' }] },
-          page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
-        });
-
-      jest.resetModules();
-      // The tool layer no longer loads the axios client; import it so the
-      // fresh module registry registers the default behind getClient().
-      await import('../utils/helpscout-client.js');
-      const toolsModule = await import('../tools/index.js');
-      toolHandler = toolsModule.toolHandler;
-    });
-
-    it('should filter results with createdBefore after merge', async () => {
-      mockOAuthToken();
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'active')
+      const scope = nock(apiRoot)
+        .get('/v3/conversations/search')
+        .query({
+          query: '(createdAt:[* TO 2024-01-10T00:00:00Z]) AND (status:(active OR pending OR closed))',
+          sortField: 'createdAt',
+          sortOrder: 'desc'
+        })
         .reply(200, {
           _embedded: { conversations: [
             { id: 1, subject: 'Old', createdAt: '2024-01-01T00:00:00Z', status: 'active' },
             { id: 2, subject: 'New', createdAt: '2024-01-15T00:00:00Z', status: 'active' }
           ]},
-          page: { size: 2, totalElements: 2, totalPages: 1, number: 1 }
+          _links: {}
         });
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'pending')
-        .reply(200, { _embedded: { conversations: [] }, page: { size: 0, totalElements: 0, totalPages: 1, number: 1 } });
-
-      nock(baseURL)
-        .get('/conversations')
-        .query(params => params.status === 'closed')
-        .reply(200, { _embedded: { conversations: [] }, page: { size: 0, totalElements: 0, totalPages: 1, number: 1 } });
 
       const result = await toolHandler.callTool({
         method: 'tools/call',
@@ -410,82 +210,22 @@ describe('v1.6.0 Stress Tests', () => {
 
       const response = JSON.parse((result.content[0] as any).text);
 
-      if (!response.error) {
-        // Should only include the old one (before Jan 10)
-        expect(response.results.length).toBe(1);
-        expect(response.results[0].id).toBe(1);
-        expect(response.searchInfo.clientSideFiltering).toBeDefined();
-      }
-    });
-
-    it('should handle createdBefore that filters all results', async () => {
-      mockOAuthToken();
-
-      ['active', 'pending', 'closed'].forEach(status => {
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === status)
-          .reply(200, {
-            _embedded: { conversations: [
-              { id: 1, subject: 'Recent', createdAt: '2024-06-01T00:00:00Z', status }
-            ]},
-            page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
-          });
-      });
-
-      const result = await toolHandler.callTool({
-        method: 'tools/call',
-        params: {
-          name: 'searchConversations',
-          arguments: { createdBefore: '2024-01-01T00:00:00Z' }  // Before all results
-        }
-      });
-
-      const response = JSON.parse((result.content[0] as any).text);
-
-      if (!response.error) {
-        expect(response.results.length).toBe(0);
-      }
+      expect(scope.isDone()).toBe(true);
+      expect(response.results.map((r: any) => r.id)).toEqual([1, 2]);
+      expect(response.searchInfo.clientSideFiltering).toBeUndefined();
     });
   });
 
-  describe('Inbox Scoping with Multi-Status', () => {
-    let toolHandler: any;
-
-    beforeEach(async () => {
-      mockOAuthToken();
-
-      nock(baseURL)
-        .get('/mailboxes')
-        .query(true)
-        .reply(200, {
-          _embedded: { mailboxes: [{ id: 123, name: 'Test' }] },
-          page: { size: 1, totalElements: 1, totalPages: 1, number: 1 }
-        });
-
-      jest.resetModules();
-      // The tool layer no longer loads the axios client; import it so the
-      // fresh module registry registers the default behind getClient().
-      await import('../utils/helpscout-client.js');
-      const toolsModule = await import('../tools/index.js');
-      toolHandler = toolsModule.toolHandler;
-    });
-
-    it('should pass inboxId to all parallel status searches', async () => {
+  describe('Inbox Scoping', () => {
+    it('should pass inboxId to v3 List Conversations', async () => {
       mockOAuthToken();
 
       const inboxId = '456';
 
-      // Verify each status search includes the mailbox parameter
-      ['active', 'pending', 'closed'].forEach(status => {
-        nock(baseURL)
-          .get('/conversations')
-          .query(params => params.status === status && params.mailbox === inboxId)
-          .reply(200, {
-            _embedded: { conversations: [] },
-            page: { size: 0, totalElements: 0, totalPages: 1, number: 1 }
-          });
-      });
+      const scope = nock(apiRoot)
+        .get('/v3/conversations')
+        .query({ ...defaultListQuery, inboxId })
+        .reply(200, { _embedded: { conversations: [] }, _links: {} });
 
       const result = await toolHandler.callTool({
         method: 'tools/call',
@@ -497,9 +237,26 @@ describe('v1.6.0 Stress Tests', () => {
 
       const response = JSON.parse((result.content[0] as any).text);
 
-      if (!response.error) {
-        expect(response.searchInfo.inboxScope).toContain(inboxId);
-      }
+      expect(scope.isDone()).toBe(true);
+      expect(response.searchInfo.inboxScope).toContain(inboxId);
+    });
+
+    it('should reject a non-numeric inboxId before calling the API', async () => {
+      mockOAuthToken();
+
+      const scope = nock(apiRoot).get('/v3/conversations').query(true).reply(200, { _embedded: { conversations: [] } });
+
+      const result = await toolHandler.callTool({
+        method: 'tools/call',
+        params: {
+          name: 'searchConversations',
+          arguments: { inboxId: 'support' }
+        }
+      });
+
+      expect(result.isError).toBe(true);
+      expect((result.content[0] as any).text).toContain('Invalid inbox ID');
+      expect(scope.isDone()).toBe(false);
     });
   });
 });

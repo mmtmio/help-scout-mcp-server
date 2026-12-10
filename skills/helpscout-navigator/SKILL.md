@@ -65,7 +65,7 @@ Inboxes are auto-discovered at connect time and listed in the server instruction
 
 ### Rule 3: searchConversations is THE Conversation Search
 
-`searchConversations` is the only conversation search and list operation. It searches **active + pending + closed by default** (spam excluded), so keyword searches do not silently miss closed tickets. Convenience filters: `contentTerms`, `subjectTerms`, `email`, `emailDomain`, `customerIds`, `hasAttachments`, `inboxId`, `folderId`, `tag`, `status`, `createdAfter`/`createdBefore`, `conversationNumber`, `assignedTo`.
+`searchConversations` is the only conversation search and list operation. It searches **active + pending + closed by default** (spam excluded), so keyword searches do not silently miss closed tickets. Convenience filters: `contentTerms`, `subjectTerms`, `email`, `emailDomain`, `customerIds`, `hasAttachments`, `inboxId`, `tag`, `status`, `createdAfter`/`createdBefore`, `conversationNumber`, `assignedTo`.
 
 ### Migration Note (older guidance)
 
@@ -75,7 +75,7 @@ If you have seen older docs for this server, these operations are gone:
 |---------|-------------|
 | `searchInboxes` | `listAllInboxes` (optionally `nameContains`), or just the server instructions |
 | `comprehensiveConversationSearch`, `advancedConversationSearch`, `structuredConversationFilter` | `searchConversations` with convenience filters |
-| `listCustomersV3` | `listCustomers` with `useV3` / `cursor` |
+| `listCustomersV3` | `listCustomers` (always v3) |
 | `getCustomerAddress` and other customer contact sub-resources | `getCustomerContacts` |
 
 ---
@@ -123,7 +123,7 @@ All operations below run through `read_help_scout`. Call `describe_help_scout` f
 | List inboxes | `listAllInboxes` | Usually unnecessary; IDs in server instructions |
 | Inbox custom fields, folders, routing | `getInbox` | `include: ["fields","folders","routing"]` |
 | Look up customer by email | `searchCustomersByEmail` | Exact match |
-| Browse customers | `listCustomers` | `useV3`/`cursor` for the v3 path |
+| Browse customers | `listCustomers` | `cursor` for the next page |
 | Full customer profile | `getCustomer` | Need customer ID |
 | Customer contact channels (emails, phones, address, ...) | `getCustomerContacts` | Need customer ID |
 | Browse organizations | `listOrganizations` | Sortable by activity, size, name |
